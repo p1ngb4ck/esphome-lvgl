@@ -4,21 +4,24 @@
 #include "esphome/core/log.h"
 #include "lvgl_esphome.h"
 
+#include "core/lv_global.h"
 #include "core/lv_obj_class_private.h"
+#include "core/lv_obj_private.h"
 
-#ifdef USE_LVGL_PPA
-extern "C" {
-void lv_draw_ppa_init(void);
-}
-#endif
-
-#include <cstring>
+#include "misc/lv_text_private.h"
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
 #include <numeric>
 
-namespace esphome::lvgl {
-static const char *const TAG = "lvgl";
+static void *lv_alloc_draw_buf(size_t size, bool internal);
+static void *draw_buf_alloc_cb(size_t size, lv_color_format_t color_format) { return lv_alloc_draw_buf(size, false); };
 
-static const size_t MIN_BUFFER_FRAC = 8;
+namespace esphome::lvgl {
+ESPHOME_LOG_TAG(TAG, "lvgl");
+
+static const size_t MIN_BUFFER_FRAC = 8;     // buffer must be at least 1/8 of the display size
+static const size_t MIN_BUFFER_SIZE = 2048;  // Sensible minimum buffer size
 
 static const char *const EVENT_NAMES[] = {
     "NONE",
@@ -79,7 +82,63 @@ std::string lv_event_code_name_for(lv_event_t *event) {
   if (event_code < sizeof(EVENT_NAMES) / sizeof(EVENT_NAMES[0])) {
     return EVENT_NAMES[event_code];
   }
-  return str_sprintf("%2d", event_code);
+  // max 4 bytes: "%u" with uint8_t (max 255, 3 digits) + null
+  char buf[4];
+  snprintf(buf, sizeof(buf), "%u", event_code);
+  return buf;
+}
+
+void LvglComponent::set_rotation(display::DisplayRotation rotation) {
+  if (this->rotation_type_ == RotationType::ROTATION_UNUSED) {
+    ESP_LOGW(TAG, "Display rotation cannot be changed unless rotation was enabled during setup.");
+    return;
+  }
+  this->rotation_ = rotation;
+  if (this->is_ready()) {
+    this->set_resolution_();
+#ifdef USE_LVGL_ORIENTATION_TRIGGER
+    this->update_orientation_();
+#endif
+    lv_obj_update_layout(this->get_screen_active());
+    lv_obj_invalidate(this->get_screen_active());
+  }
+}
+
+void LvglComponent::set_rotation(int angle) {
+  // Normalize to [0, 360). The DisplayRotation enum values are the angles in degrees.
+  angle %= 360;
+  if (angle < 0)
+    angle += 360;
+  if (angle % 90 != 0) {
+    ESP_LOGW(TAG, "Invalid rotation angle %d; must be a multiple of 90 degrees.", angle);
+    return;
+  }
+  this->set_rotation(static_cast<display::DisplayRotation>(angle));
+}
+
+void LvglComponent::rotate_coordinates(int32_t &x, int32_t &y) const {
+  switch (this->rotation_) {
+    default:
+      break;
+
+    case display::DISPLAY_ROTATION_180_DEGREES: {
+      x = this->width_ - x - 1;
+      y = this->height_ - y - 1;
+      break;
+    }
+    case display::DISPLAY_ROTATION_270_DEGREES: {
+      auto tmp = x;
+      x = this->height_ - y - 1;
+      y = tmp;
+      break;
+    }
+    case display::DISPLAY_ROTATION_90_DEGREES: {
+      auto tmp = y;
+      y = this->width_ - x - 1;
+      x = tmp;
+      break;
+    }
+  }
 }
 
 static void rounder_cb(lv_event_t *event) {
@@ -102,13 +161,14 @@ void LvglComponent::render_end_cb(lv_event_t *event) {
   comp->draw_end_();
 }
 
+#ifdef USE_LVGL_DRAW_START_TRIGGER
 void LvglComponent::render_start_cb(lv_event_t *event) {
   ESP_LOGVV(TAG, "Draw start");
   auto *comp = static_cast<LvglComponent *>(lv_event_get_user_data(event));
   comp->draw_start_();
 }
+#endif
 
-lv_event_code_t lv_api_event;     // NOLINT
 lv_event_code_t lv_update_event;  // NOLINT
 void LvglComponent::dump_config() {
   ESP_LOGCONFIG(TAG,
@@ -117,7 +177,18 @@ void LvglComponent::dump_config() {
                 "  Buffer size: %zu%%\n"
                 "  Rotation: %d\n"
                 "  Draw rounding: %d",
-                this->width_, this->height_, 100 / this->buffer_frac_, this->rotation, (int) this->draw_rounding);
+                this->width_, this->height_, 100 / this->buffer_frac_, this->rotation_, (int) this->draw_rounding);
+  if (this->rotation_type_ != ROTATION_UNUSED) {
+    const char *rot_type = "hardware via display driver";
+    if (this->rotation_type_ == RotationType::ROTATION_SOFTWARE) {
+#ifdef USE_ESP32_VARIANT_ESP32P4
+      rot_type = this->ppa_client_ != nullptr ? "software (PPA accelerated)" : "software";
+#else
+      rot_type = "software";
+#endif
+    }
+    ESP_LOGCONFIG(TAG, "  Rotation type: %s", rot_type);
+  }
 }
 
 void LvglComponent::set_paused(bool paused, bool show_snow) {
@@ -127,40 +198,74 @@ void LvglComponent::set_paused(bool paused, bool show_snow) {
     lv_display_trigger_activity(this->disp_);  // resets the inactivity time
     lv_obj_invalidate(lv_screen_active());
   }
+#ifdef USE_LVGL_PAUSE_TRIGGER
   if (paused && this->pause_callback_ != nullptr)
-    this->pause_callback_->trigger();
+    this->pause_callback_();
+#endif
+#ifdef USE_LVGL_RESUME_TRIGGER
   if (!paused && this->resume_callback_ != nullptr)
-    this->resume_callback_->trigger();
+    this->resume_callback_();
+#endif
 }
 
 void LvglComponent::esphome_lvgl_init() {
   lv_init();
-#ifdef USE_LVGL_PPA
-  // Initialize PPA draw unit after lv_init()
-  // Uses custom PPA code (based on https://github.com/lvgl/lvgl/pull/9162)
-  // LVGL 9.5 includes this fix natively; kept as fallback
-  lv_draw_ppa_init();
-#endif
+  // override draw buf alloc to ensure proper alignment for PPA
+  LV_GLOBAL_DEFAULT()->draw_buf_handlers.buf_malloc_cb = draw_buf_alloc_cb;
+  LV_GLOBAL_DEFAULT()->draw_buf_handlers.buf_free_cb = lv_free_core;
+  LV_GLOBAL_DEFAULT()->image_cache_draw_buf_handlers.buf_malloc_cb = draw_buf_alloc_cb;
+  LV_GLOBAL_DEFAULT()->image_cache_draw_buf_handlers.buf_free_cb = lv_free_core;
+  LV_GLOBAL_DEFAULT()->font_draw_buf_handlers.buf_malloc_cb = draw_buf_alloc_cb;
+  LV_GLOBAL_DEFAULT()->font_draw_buf_handlers.buf_free_cb = lv_free_core;
   lv_tick_set_cb([] { return millis(); });
   lv_update_event = static_cast<lv_event_code_t>(lv_event_register_id());
-  lv_api_event = static_cast<lv_event_code_t>(lv_event_register_id());
 }
 
-void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event) {
-  lv_obj_add_event_cb(obj, callback, event, nullptr);
-}
-
-void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event1,
-                                 lv_event_code_t event2) {
-  add_event_cb(obj, callback, event1);
-  add_event_cb(obj, callback, event2);
+void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event, void *user_data) {
+  lv_obj_add_event_cb(obj, callback, event, user_data);
 }
 
 void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event1,
-                                 lv_event_code_t event2, lv_event_code_t event3) {
-  add_event_cb(obj, callback, event1);
-  add_event_cb(obj, callback, event2);
-  add_event_cb(obj, callback, event3);
+                                 lv_event_code_t event2, void *user_data) {
+  add_event_cb(obj, callback, event1, user_data);
+  add_event_cb(obj, callback, event2, user_data);
+}
+
+void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event1,
+                                 lv_event_code_t event2, lv_event_code_t event3, void *user_data) {
+  add_event_cb(obj, callback, event1, user_data);
+  add_event_cb(obj, callback, event2, user_data);
+  add_event_cb(obj, callback, event3, user_data);
+}
+
+void LvglComponent::lv_obj_set_custom_flag(lv_obj_t *obj, lv_obj_flag_t flag, bool value) {
+  // LVGL 9.6 keeps these flags in spec_attr->user_flags, in the same bits as its deprecated lv_obj_add_flag()
+  uint8_t mask;
+  switch (flag) {
+    case LV_OBJ_FLAG_LAYOUT_2:
+      mask = 1 << 1;
+      break;
+    case LV_OBJ_FLAG_WIDGET_1:
+      mask = 1 << 2;
+      break;
+    case LV_OBJ_FLAG_WIDGET_2:
+      mask = 1 << 3;
+      break;
+    default:
+      return;
+  }
+  if (value) {
+    lv_obj_spec_attr_t *spec_attr = lv_obj_allocate_spec_attr(obj);
+    if (spec_attr == nullptr)
+      return;
+    spec_attr->user_flags |= mask;
+  } else if (obj->spec_attr != nullptr) {
+    obj->spec_attr->user_flags &= ~mask;
+  }
+  if (flag == LV_OBJ_FLAG_LAYOUT_2) {
+    lv_obj_mark_layout_as_dirty(lv_obj_get_parent(obj));
+    lv_obj_mark_layout_as_dirty(obj);
+  }
 }
 
 void LvglComponent::add_page(LvPageType *page) {
@@ -170,27 +275,37 @@ void LvglComponent::add_page(LvPageType *page) {
   page->setup(this->pages_.size() - 1);
 }
 
-void LvglComponent::show_page(size_t index, lv_scr_load_anim_t anim, uint32_t time) {
+void LvglComponent::show_page(size_t index, lv_screen_load_anim_t anim, uint32_t time) {
   if (index >= this->pages_.size())
     return;
   this->current_page_ = index;
-  lv_scr_load_anim(this->pages_[this->current_page_]->obj, anim, time, 0, false);
+  if (anim == LV_SCREEN_LOAD_ANIM_NONE) {
+    lv_screen_load(this->pages_[this->current_page_]->obj);
+  } else {
+    lv_screen_load_anim(this->pages_[this->current_page_]->obj, anim, time, 0, false);
+  }
 }
 
-void LvglComponent::show_next_page(lv_scr_load_anim_t anim, uint32_t time) {
+void LvglComponent::show_next_page(lv_screen_load_anim_t anim, uint32_t time) {
   if (this->pages_.empty() || (this->current_page_ == this->pages_.size() - 1 && !this->page_wrap_))
     return;
+  size_t start = this->current_page_;
   do {
     this->current_page_ = (this->current_page_ + 1) % this->pages_.size();
+    if (this->current_page_ == start)
+      return;  // all pages have skip=true (guaranteed not to happen by YAML validation)
   } while (this->pages_[this->current_page_]->skip);  // skip empty pages()
   this->show_page(this->current_page_, anim, time);
 }
 
-void LvglComponent::show_prev_page(lv_scr_load_anim_t anim, uint32_t time) {
+void LvglComponent::show_prev_page(lv_screen_load_anim_t anim, uint32_t time) {
   if (this->pages_.empty() || (this->current_page_ == 0 && !this->page_wrap_))
     return;
+  size_t start = this->current_page_;
   do {
     this->current_page_ = (this->current_page_ + this->pages_.size() - 1) % this->pages_.size();
+    if (this->current_page_ == start)
+      return;  // all pages have skip=true (guaranteed not to happen by YAML validation)
   } while (this->pages_[this->current_page_]->skip);  // skip empty pages()
   this->show_page(this->current_page_, anim, time);
 }
@@ -198,79 +313,173 @@ void LvglComponent::show_prev_page(lv_scr_load_anim_t anim, uint32_t time) {
 size_t LvglComponent::get_current_page() const { return this->current_page_; }
 bool LvPageType::is_showing() const { return this->parent_->get_current_page() == this->index; }
 
+#ifdef USE_ESP32_VARIANT_ESP32P4
+bool LvglComponent::ppa_rotate_(const lv_color_data *src, lv_color_data *dst, uint16_t width, uint16_t height,
+                                uint32_t height_rounded) {
+  ppa_srm_rotation_angle_t angle;
+  uint16_t out_w, out_h;
+
+  // Map ESPHome clockwise display rotation to PPA counter-clockwise angles
+  switch (this->rotation_) {
+    case display::DISPLAY_ROTATION_90_DEGREES:
+      angle = PPA_SRM_ROTATION_ANGLE_270;  // 270° CCW = 90° CW
+      out_w = height_rounded;
+      out_h = width;
+      break;
+    case display::DISPLAY_ROTATION_180_DEGREES:
+      angle = PPA_SRM_ROTATION_ANGLE_180;
+      out_w = width;
+      out_h = height;
+      break;
+    case display::DISPLAY_ROTATION_270_DEGREES:
+      angle = PPA_SRM_ROTATION_ANGLE_90;  // 90° CCW = 270° CW
+      out_w = height_rounded;
+      out_h = width;
+      break;
+    default:
+      return false;  // No rotation needed
+  }
+
+  // Align buffer size to cache line (LV_DRAW_BUF_ALIGN) as required by PPA DMA
+  // the underlying buffer will be large enough as the size is also padded when allocating.
+  size_t out_buf_size = out_w * out_h * sizeof(lv_color_data);
+  out_buf_size = LV_ROUND_UP(out_buf_size, LV_DRAW_BUF_ALIGN);
+
+  ppa_srm_oper_config_t srm_config{};
+  srm_config.in.buffer = src;
+  srm_config.in.pic_w = width;
+  srm_config.in.pic_h = height;
+  srm_config.in.block_w = width;
+  srm_config.in.block_h = height;
+#if LV_COLOR_DEPTH == 16
+  srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+#elif LV_COLOR_DEPTH == 32
+  srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_ARGB8888;
+#endif
+  srm_config.out.buffer = dst;
+  srm_config.out.buffer_size = out_buf_size;
+  srm_config.out.pic_w = out_w;
+  srm_config.out.pic_h = out_h;
+#if LV_COLOR_DEPTH == 16
+  srm_config.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+#elif LV_COLOR_DEPTH == 32
+  srm_config.out.srm_cm = PPA_SRM_COLOR_MODE_ARGB8888;
+#endif
+  srm_config.rotation_angle = angle;
+  srm_config.scale_x = 1.0f;
+  srm_config.scale_y = 1.0f;
+  srm_config.mode = PPA_TRANS_MODE_BLOCKING;
+
+  esp_err_t ret = ppa_do_scale_rotate_mirror(this->ppa_client_, &srm_config);
+  if (ret != ESP_OK) {
+    ESP_LOGW(TAG, "PPA rotation failed: %s", esp_err_to_name(ret));
+    ESP_LOGW(TAG, "PPA SRM: in=%ux%u src=%p, out=%ux%u dst=%p size=%zu, angle=%d", width, height, src, out_w, out_h,
+             dst, out_buf_size, (int) angle);
+    return false;
+  }
+  return true;
+}
+#endif  // USE_ESP32_VARIANT_ESP32P4
+
 void LvglComponent::draw_buffer_(const lv_area_t *area, lv_color_data *ptr) {
   auto width = lv_area_get_width(area);
   auto height = lv_area_get_height(area);
   auto height_rounded = (height + this->draw_rounding - 1) / this->draw_rounding * this->draw_rounding;
   auto x1 = area->x1;
   auto y1 = area->y1;
-  lv_color_data *dst = reinterpret_cast<lv_color_data *>(this->rotate_buf_);
-  switch (this->rotation) {
-    case display::DISPLAY_ROTATION_90_DEGREES:
-      for (lv_coord_t x = height; x-- != 0;) {
-        for (lv_coord_t y = 0; y != width; y++) {
-          dst[y * height_rounded + x] = *ptr++;
-        }
-      }
-      y1 = x1;
-      x1 = this->height_ - area->y1 - height;
-      width = height;
-      height = width;
-      width = height_rounded;
-      break;
+  if (this->rotation_type_ == ROTATION_SOFTWARE) {
+    lv_color_data *dst = reinterpret_cast<lv_color_data *>(this->rotate_buf_);
+#ifdef USE_ESP32_VARIANT_ESP32P4
+    bool ppa_done = this->ppa_client_ != nullptr && this->ppa_rotate_(ptr, dst, width, height, height_rounded);
+    if (!ppa_done)
+#endif
+    {
+      switch (this->rotation_) {
+        case display::DISPLAY_ROTATION_90_DEGREES:
+          for (lv_coord_t x = height; x-- != 0;) {
+            for (lv_coord_t y = 0; y != width; y++) {
+              dst[y * height_rounded + x] = *ptr++;
+            }
+          }
+          break;
 
-    case display::DISPLAY_ROTATION_180_DEGREES:
-      for (lv_coord_t y = height; y-- != 0;) {
-        for (lv_coord_t x = width; x-- != 0;) {
-          dst[y * width + x] = *ptr++;
-        }
-      }
-      x1 = this->width_ - x1 - width;
-      y1 = this->height_ - y1 - height;
-      break;
+        case display::DISPLAY_ROTATION_180_DEGREES:
+          for (lv_coord_t y = height; y-- != 0;) {
+            for (lv_coord_t x = width; x-- != 0;) {
+              dst[y * width + x] = *ptr++;
+            }
+          }
+          break;
 
-    case display::DISPLAY_ROTATION_270_DEGREES:
-      for (lv_coord_t x = 0; x != height; x++) {
-        for (lv_coord_t y = width; y-- != 0;) {
-          dst[y * height_rounded + x] = *ptr++;
-        }
-      }
-      x1 = y1;
-      y1 = this->width_ - area->x1 - width;
-      height = width;
-      width = height_rounded;
-      break;
+        case display::DISPLAY_ROTATION_270_DEGREES:
+          for (lv_coord_t x = 0; x != height; x++) {
+            for (lv_coord_t y = width; y-- != 0;) {
+              dst[y * height_rounded + x] = *ptr++;
+            }
+          }
+          break;
 
-    default:
-      dst = ptr;
-      break;
+        default:
+          dst = ptr;
+          break;
+      }
+    }
+    // Coordinate adjustments apply regardless of PPA or SW rotation
+    switch (this->rotation_) {
+      case display::DISPLAY_ROTATION_90_DEGREES:
+        y1 = x1;
+        x1 = this->width_ - area->y1 - height;
+        height = width;
+        width = height_rounded;
+        break;
+
+      case display::DISPLAY_ROTATION_180_DEGREES:
+        x1 = this->width_ - x1 - width;
+        y1 = this->height_ - y1 - height;
+        break;
+
+      case display::DISPLAY_ROTATION_270_DEGREES:
+        x1 = y1;
+        y1 = this->height_ - area->x1 - width;
+        height = width;
+        width = height_rounded;
+        break;
+
+      default:
+        break;
+    }
+    ptr = dst;
   }
   for (auto *display : this->displays_) {
-    display->draw_pixels_at(x1, y1, width, height, (const uint8_t *) dst, display::COLOR_ORDER_RGB, LV_BITNESS,
-                            this->big_endian_);
+    display->draw_pixels_at(x1, y1, width, height, (const uint8_t *) ptr, LV_BITNESS, this->big_endian_);
   }
 }
 
 void LvglComponent::flush_cb_(lv_display_t *disp_drv, const lv_area_t *area, uint8_t *color_p) {
-  if (!this->is_paused()) {
+  // no guard here for display busy, since LVGL will not call flush_cb until the refresh timer fires,
+  // and while the display is busy this is reset to 5 minutes. If that expires and the display is still
+  // busy there are bigger problems.
+  if (!this->paused_) {
     auto now = millis();
     this->draw_buffer_(area, reinterpret_cast<lv_color_data *>(color_p));
-    ESP_LOGV(TAG, "flush_cb, area=%d/%d, %d/%d took %dms", area->x1, area->y1, lv_area_get_width(area),
-             lv_area_get_height(area), (int) (millis() - now));
+    ESP_LOGV(TAG, "flush_cb, area=%d/%d, %d/%d took %dms", (int) area->x1, (int) area->y1,
+             (int) lv_area_get_width(area), (int) lv_area_get_height(area), (int) (millis() - now));
   }
   lv_display_flush_ready(disp_drv);
 }
 
-IdleTrigger::IdleTrigger(LvglComponent *parent, TemplatableValue<uint32_t> timeout) : timeout_(std::move(timeout)) {
-  parent->add_on_idle_callback([this](uint32_t idle_time) {
-    if (!this->is_idle_ && idle_time > this->timeout_.value()) {
-      this->is_idle_ = true;
-      this->trigger();
-    } else if (this->is_idle_ && idle_time < this->timeout_.value()) {
-      this->is_idle_ = false;
-    }
-  });
+#ifdef USE_LVGL_IDLE_TRIGGER
+bool IdleDetector::check(LvglComponent *parent, uint32_t timeout) {
+  uint32_t idle_time = parent->get_idle_time();
+  if (!this->is_idle_ && idle_time > timeout) {
+    this->is_idle_ = true;
+    return true;
+  }
+  if (this->is_idle_ && idle_time < timeout)
+    this->is_idle_ = false;
+  return false;
 }
+#endif
 
 #ifdef USE_LVGL_TOUCHSCREEN
 LVTouchListener::LVTouchListener(uint16_t long_press_time, uint16_t long_press_repeat_time, LvglComponent *parent) {
@@ -279,13 +488,14 @@ LVTouchListener::LVTouchListener(uint16_t long_press_time, uint16_t long_press_r
   lv_indev_set_type(this->drv_, LV_INDEV_TYPE_POINTER);
   lv_indev_set_disp(this->drv_, parent->get_disp());
   lv_indev_set_long_press_time(this->drv_, long_press_time);
-  // long press repeat time TBD
+  lv_indev_set_long_press_repeat_time(this->drv_, long_press_repeat_time);
   lv_indev_set_user_data(this->drv_, this);
   lv_indev_set_read_cb(this->drv_, [](lv_indev_t *d, lv_indev_data_t *data) {
     auto *l = static_cast<LVTouchListener *>(lv_indev_get_user_data(d));
     if (l->touch_pressed_) {
       data->point.x = l->touch_point_.x;
       data->point.y = l->touch_point_.y;
+      l->parent_->rotate_coordinates(data->point.x, data->point.y);
       data->state = LV_INDEV_STATE_PRESSED;
     } else {
       data->state = LV_INDEV_STATE_RELEASED;
@@ -302,10 +512,12 @@ void LVTouchListener::update(const touchscreen::TouchPoints_t &tpoints) {
 
 #ifdef USE_LVGL_METER
 
-int16_t lv_get_needle_angle_for_value(lv_obj_t *obj, int value) {
+int16_t lv_get_needle_angle_for_value(lv_obj_t *obj, int32_t value) {
   auto *scale = lv_obj_get_parent(obj);
   auto min_value = lv_scale_get_range_min_value(scale);
-  return ((value - min_value) * lv_scale_get_angle_range(scale) / (lv_scale_get_range_max_value(scale) - min_value) +
+  auto max_value = lv_scale_get_range_max_value(scale);
+  value = clamp(value, min_value, max_value);
+  return ((value - min_value) * lv_scale_get_angle_range(scale) / (max_value - min_value) +
           lv_scale_get_rotation((scale))) %
          360;
 }
@@ -318,7 +530,7 @@ void IndicatorLine::set_obj(lv_obj_t *lv_obj) {
       [](lv_event_t *e) {
         auto *indicator = static_cast<IndicatorLine *>(lv_event_get_user_data(e));
         indicator->update_length_();
-        ESP_LOGD(TAG, "Updated length, value = %d", indicator->angle_);
+        ESP_LOGV(TAG, "Updated length, value = %d", indicator->angle_);
       },
       LV_EVENT_SIZE_CHANGED, this);
 }
@@ -332,30 +544,76 @@ void IndicatorLine::set_value(int value) {
 }
 
 void IndicatorLine::update_length_() {
-  uint32_t actual_needle_length;
-  auto radius = lv_obj_get_width(lv_obj_get_parent(this->obj)) / 2;
+  auto cx = lv_obj_get_width(lv_obj_get_parent(this->obj)) / 2;
+  auto cy = lv_obj_get_height(lv_obj_get_parent(this->obj)) / 2;
+  auto radius = clamp_at_most(cx, cy);
   auto length = lv_obj_get_style_length(this->obj, LV_PART_MAIN);
   auto radial_offset = lv_obj_get_style_radial_offset(this->obj, LV_PART_MAIN);
   if (LV_COORD_IS_PCT(radial_offset)) {
     radial_offset = radius * LV_COORD_GET_PCT(radial_offset) / 100;
   }
   if (LV_COORD_IS_PCT(length)) {
-    actual_needle_length = radius * LV_COORD_GET_PCT(length) / 100;
+    length = radius * LV_COORD_GET_PCT(length) / 100;
   } else if (length < 0) {
-    actual_needle_length = radius + length;
-  } else {
-    actual_needle_length = length;
+    length += radius;
   }
   auto x = lv_trigo_cos(this->angle_) / 32768.0f;
   auto y = lv_trigo_sin(this->angle_) / 32768.0f;
+  // radius here also represents the offset of the scale center from top left
   this->points_[0].x = radius + radial_offset * x;
   this->points_[0].y = radius + radial_offset * y;
-  this->points_[1].x = x * actual_needle_length + radius;
-  this->points_[1].y = y * actual_needle_length + radius;
+  this->points_[1].x = radius + x * (radial_offset + length);
+  this->points_[1].y = radius + y * (radial_offset + length);
   lv_obj_refresh_self_size(this->obj);
   lv_obj_invalidate(this->obj);
 }
 #endif
+
+#ifdef USE_LVGL_TABLE
+uint32_t lv_table_get_selected_row(lv_obj_t *obj) {
+  uint32_t row;
+  uint32_t column;
+  lv_table_get_selected_cell(obj, &row, &column);
+  return row;
+}
+
+uint32_t lv_table_get_selected_column(lv_obj_t *obj) {
+  uint32_t row;
+  uint32_t column;
+  lv_table_get_selected_cell(obj, &row, &column);
+  return column;
+}
+
+void LvTableType::set_obj(lv_obj_t *lv_obj) {
+  LvCompound::set_obj(lv_obj);
+  lv_obj_add_event_cb(
+      lv_obj,
+      [](lv_event_t *e) {
+        auto *table = static_cast<LvTableType *>(lv_event_get_user_data(e));
+        table->update_column_widths_();
+      },
+      LV_EVENT_SIZE_CHANGED, this);
+}
+
+void LvTableType::add_column_width_pct(uint32_t col, uint8_t pct) {
+  for (auto &i : this->column_pct_) {
+    if (i.col == col) {
+      i.pct = pct;
+      this->update_column_widths_();
+      return;
+    }
+  }
+  this->column_pct_.push_back({col, pct});
+  this->update_column_widths_();
+}
+
+void LvTableType::update_column_widths_() {
+  auto content_width = lv_obj_get_content_width(this->obj);
+  for (const auto &col : this->column_pct_) {
+    lv_table_set_column_width(this->obj, col.col, content_width * col.pct / 100);
+  }
+}
+#endif  // USE_LVGL_TABLE
 
 #ifdef USE_LVGL_KEY_LISTENER
 LVEncoderListener::LVEncoderListener(lv_indev_type_t type, uint16_t long_press_time, uint16_t long_press_repeat_time) {
@@ -375,6 +633,880 @@ LVEncoderListener::LVEncoderListener(lv_indev_type_t type, uint16_t long_press_t
 }
 #endif  // USE_LVGL_KEY_LISTENER
 
+#ifdef USE_LVGL_HID
+// Keys that type into a focused text area rather than act: letters, digits, space, punctuation and
+// the keypad but its Enter, without Ctrl or GUI.
+static bool types_text(uint16_t page, uint16_t usage, uint8_t mods) {
+  if (page != hid::PAGE_KEYBOARD || (mods & (KeyBindings::MOD_CTRL | KeyBindings::MOD_GUI)) != 0)
+    return false;
+  return (usage >= 0x04 && usage <= 0x27) || (usage >= 0x2C && usage <= 0x38) ||
+         (usage >= 0x54 && usage <= 0x63 && usage != 0x58) || usage == 0x64 || (usage >= 0x87 && usage <= 0x89);
+}
+
+static bool is_textarea(lv_obj_t *obj) {
+#ifdef USE_LVGL_TEXTAREA
+  return obj != nullptr && lv_obj_check_type(obj, &lv_textarea_class);
+#else
+  return false;
+#endif
+}
+
+// Whether the widget does something with the arrow key itself (a slider its value, an open
+// dropdown its selection); otherwise the arrow moves the focus.
+static bool uses_key(lv_obj_t *obj, uint32_t key) {
+  [[maybe_unused]] const bool vertical = key == LV_KEY_UP || key == LV_KEY_DOWN;
+#ifdef USE_LVGL_SLIDER
+  if (lv_obj_check_type(obj, &lv_slider_class)) {
+    const lv_slider_orientation_t orientation = lv_slider_get_orientation(obj);
+    const bool upright = orientation == LV_SLIDER_ORIENTATION_VERTICAL ||
+                         (orientation == LV_SLIDER_ORIENTATION_AUTO && lv_obj_get_height(obj) > lv_obj_get_width(obj));
+    return vertical == upright;
+  }
+#endif
+#ifdef USE_LVGL_ARC
+  if (lv_obj_check_type(obj, &lv_arc_class))
+    return !vertical;
+#endif
+#ifdef USE_LVGL_ROLLER
+  if (lv_obj_check_type(obj, &lv_roller_class))
+    return vertical;
+#endif
+#ifdef USE_LVGL_DROPDOWN
+  if (lv_obj_check_type(obj, &lv_dropdown_class))
+    return lv_dropdown_is_open(obj);
+#endif
+#ifdef USE_LVGL_TEXTAREA
+  if (lv_obj_check_type(obj, &lv_textarea_class))
+    return !vertical || !lv_textarea_get_one_line(obj);
+#endif
+#ifdef USE_LVGL_SPINBOX
+  if (lv_obj_check_type(obj, &lv_spinbox_class))
+    return true;
+#endif
+#ifdef USE_LVGL_BUTTONMATRIX
+  if (lv_obj_check_type(obj, &lv_buttonmatrix_class))
+    return true;
+#endif
+#ifdef USE_LVGL_KEYBOARD
+  if (lv_obj_check_type(obj, &lv_keyboard_class))
+    return true;
+#endif
+#ifdef USE_LVGL_TABLE
+  if (lv_obj_check_type(obj, &lv_table_class))
+    return true;
+#endif
+  return false;
+}
+
+LVHIDKeypadListener::LVHIDKeypadListener(hid::HIDInput *input, KeyBindings *bindings, uint16_t long_press_time,
+                                         uint16_t long_press_repeat_time)
+    : bindings_(bindings) {
+  this->drv_ = lv_indev_create();
+  lv_indev_set_type(this->drv_, LV_INDEV_TYPE_KEYPAD);
+  lv_indev_set_long_press_time(this->drv_, long_press_time);
+  lv_indev_set_long_press_repeat_time(this->drv_, long_press_repeat_time);
+  lv_indev_set_user_data(this->drv_, this);
+  lv_indev_set_read_cb(this->drv_, [](lv_indev_t *d, lv_indev_data_t *data) {
+    static_cast<LVHIDKeypadListener *>(lv_indev_get_user_data(d))->read_(data);
+  });
+  input->add_on_key_event_callback([this, input](uint16_t page, uint16_t usage, bool pressed) {
+    LvglComponent::KeyTap *tap = this->parent_ != nullptr ? this->parent_->get_key_tap() : nullptr;
+    if (tap != nullptr && tap->key_tap(input->key_source(), input->key_source_label(), page, usage, pressed))
+      return;
+    const bool keyboard = page == hid::PAGE_KEYBOARD;
+    this->push_(static_cast<uint32_t>(page) << 16 | usage, KeyBindings::modifiers_of(input->get_modifiers()),
+                pressed ? KEY_PRESS : KEY_RELEASE, keyboard ? input->layout_char(usage) : 0,
+                keyboard && usage == 0xE6 && input->layout_has_level3(), input->key_source());
+  });
+  // Typed characters; Enter and Tab are keys.
+}
+
+// From the HID transport's task; read_() takes them on the LVGL thread.
+bool LVHIDKeypadListener::push_(uint32_t code, uint8_t mods, EventKind kind, uint32_t layout_char, bool level3,
+                                uint32_t source) {
+  if (this->parent_->is_paused()) {
+    if (kind == KEY_RELEASE)
+      this->parent_->maybe_wakeup();
+    if (kind == TEXT && this->parent_->get_paused_input() == nullptr)
+  }
+  const uint8_t tail = this->tail_.load(std::memory_order_relaxed);
+  if (static_cast<uint8_t>(tail - this->head_.load(std::memory_order_acquire)) == QUEUE_SIZE)
+  this->queue_[tail % QUEUE_SIZE] = {code, layout_char, mods, kind, level3, source};
+  this->tail_.store(tail + 1, std::memory_order_release);
+}
+
+void LVHIDKeypadListener::read_(lv_indev_data_t *data) {
+  if (this->release_next_) {
+    this->release_next_ = false;
+    this->pressed_ = false;
+  } else {
+    uint8_t head = this->head_.load(std::memory_order_relaxed);
+    while (head != this->tail_.load(std::memory_order_acquire)) {
+      const Event event = this->queue_[head % QUEUE_SIZE];
+      this->head_.store(++head, std::memory_order_release);
+      if (event.kind == TEXT) {
+        if (!is_textarea(this->focused_()))
+          continue;
+        this->key_ = lv_text_unicode_to_encoded(event.code);
+        this->pressed_ = true;
+        this->release_next_ = true;
+        break;
+      }
+      this->track_(event.code, event.kind == KEY_PRESS);
+      if (event.kind == KEY_PRESS) {
+        Held *slot = nullptr;
+        for (Held &held : this->held_) {
+          if (held.code == 0) {
+            slot = &held;
+            break;
+          }
+        }
+        const uint32_t key = this->press_(event.code >> 16, event.code & 0xFFFF, event.mods);
+        if (key == 0 || slot == nullptr)
+          continue;
+        *slot = {event.code, key};
+        this->key_ = key;
+        this->pressed_ = true;
+        break;
+      }
+      if (this->bindings_->take_learned_release(event.code >> 16, event.code & 0xFFFF))
+        continue;
+      if (LVHIDPointerListener *pointer = this->parent_->get_key_pointer())
+        pointer->key_release(event.code);
+      Held *held = nullptr;
+      for (Held &h : this->held_) {
+        if (h.code == event.code)
+          held = &h;
+      }
+      if (held == nullptr)
+        continue;
+      this->key_ = held->lv_key;
+      held->code = 0;
+      this->pressed_ = false;
+      break;
+    }
+  }
+  data->key = this->key_;
+  data->state = this->pressed_ ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+  data->continue_reading =
+      this->release_next_ || this->head_.load(std::memory_order_relaxed) != this->tail_.load(std::memory_order_acquire);
+}
+
+void LVHIDKeypadListener::run_paused() {
+  LvglComponent::PausedInput *taker = this->parent_->get_paused_input();
+  uint8_t head = this->head_.load(std::memory_order_relaxed);
+  while (head != this->tail_.load(std::memory_order_acquire)) {
+    const Event event = this->queue_[head % QUEUE_SIZE];
+    this->head_.store(++head, std::memory_order_release);
+    if (event.kind == TEXT) {
+      if (taker != nullptr)
+        taker->paused_text(event.code);
+      continue;
+    }
+    const uint16_t page = event.code >> 16;
+    const uint16_t usage = event.code & 0xFFFF;
+    this->track_(event.code, event.kind == KEY_PRESS);
+    if (event.kind == KEY_RELEASE) {
+      if (this->bindings_->take_learned_release(page, usage))
+        continue;
+      for (Held &held : this->held_) {
+        if (held.code == event.code) {
+          held.code = 0;
+          this->pressed_ = false;
+        }
+      }
+      if (taker != nullptr)
+        taker->paused_key(page, usage, event.mods, false, this->bindings_->resolve(page, usage, event.mods),
+                          event.layout_char, event.level3, event.source);
+      continue;
+    }
+    if (event.kind != KEY_PRESS)
+      continue;
+    if (this->bindings_->take_learned(page, usage, event.mods))
+      continue;
+    const int combo = this->bindings_->resolve_combo(page, usage, this->down_, this->down_count_);
+    const int action = combo >= 0 ? combo : this->bindings_->resolve(page, usage, event.mods);
+    if (taker != nullptr &&
+        taker->paused_key(page, usage, event.mods, true, action, event.layout_char, event.level3, event.source) &&
+        action < KeyBindings::BUILTIN_COUNT)
+      continue;
+    this->bindings_->fire(action);
+  }
+}
+
+void LVHIDKeypadListener::track_(uint32_t code, bool pressed) {
+  uint8_t at = 0;
+  while (at < this->down_count_ && this->down_[at] != code)
+    at++;
+  if (pressed && at == this->down_count_ && this->down_count_ < DOWN_SIZE) {
+    this->down_[this->down_count_++] = code;
+  } else if (!pressed && at < this->down_count_) {
+    this->down_[at] = this->down_[--this->down_count_];
+  }
+}
+
+uint32_t LVHIDKeypadListener::press_(uint16_t page, uint16_t usage, uint8_t mods) {
+  if (this->bindings_->take_learned(page, usage, mods))
+    return 0;
+  const int combo = this->bindings_->resolve_combo(page, usage, this->down_, this->down_count_);
+  // A page testing a gamepad gets its buttons and D-pad; only combos still act.
+  if (this->bindings_->capturing() && KeyBindings::is_pad_key(page, usage)) {
+    this->bindings_->fire(combo);
+    return 0;
+  }
+  lv_obj_t *focused = this->focused_();
+  if (combo >= 0) {
+    const uint32_t key = combo < KeyBindings::BUILTIN_COUNT ? this->builtin_(combo, focused) : 0;
+    this->bindings_->fire(combo);
+    return key;
+  }
+  if (is_textarea(focused) && types_text(page, usage, mods))
+    return 0;
+  const int action = this->bindings_->resolve(page, usage, mods);
+  if (action < 0)
+    return 0;
+  LVHIDPointerListener *pointer = this->parent_->get_key_pointer();
+  if (pointer != nullptr && pointer->is_key_mode() &&
+      ((action >= KeyBindings::ACT_UP && action <= KeyBindings::ACT_RIGHT) || action == KeyBindings::ACT_ENTER)) {
+    static constexpr uint32_t KEYS[] = {LV_KEY_UP, LV_KEY_DOWN, LV_KEY_LEFT, LV_KEY_RIGHT};
+    pointer->key_press(static_cast<uint32_t>(page) << 16 | usage,
+                       action == KeyBindings::ACT_ENTER ? static_cast<uint32_t>(LV_KEY_ENTER)
+                                                        : KEYS[action - KeyBindings::ACT_UP]);
+    return 0;
+  }
+  const uint32_t key = action < KeyBindings::BUILTIN_COUNT ? this->builtin_(action, focused) : 0;
+  this->bindings_->fire(action);
+  return key;
+}
+
+uint32_t LVHIDKeypadListener::builtin_(int action, lv_obj_t *focused) {
+  lv_obj_t *modal = this->modal_();
+  lv_obj_t *from = focused != nullptr && this->reachable_(focused, modal) ? focused : nullptr;
+  switch (action) {
+    case KeyBindings::ACT_UP:
+    case KeyBindings::ACT_DOWN:
+    case KeyBindings::ACT_LEFT:
+    case KeyBindings::ACT_RIGHT: {
+      static constexpr uint32_t ARROWS[] = {LV_KEY_UP, LV_KEY_DOWN, LV_KEY_LEFT, LV_KEY_RIGHT};
+      const uint32_t key = ARROWS[action - KeyBindings::ACT_UP];
+      if (from != nullptr && uses_key(from, key))
+        return key;
+      this->move_focus_(key, from, modal);
+      return 0;
+    }
+    case KeyBindings::ACT_NEXT:
+    case KeyBindings::ACT_PREV:
+      this->step_focus_(action == KeyBindings::ACT_NEXT, from, modal);
+      return 0;
+    case KeyBindings::ACT_ENTER:
+      if (from == nullptr) {
+        this->move_focus_(0, nullptr, modal);
+        return 0;
+      }
+      return LV_KEY_ENTER;
+    case KeyBindings::ACT_BACK:
+      return LV_KEY_ESC;
+    case KeyBindings::ACT_HOME:
+      return LV_KEY_HOME;
+    case KeyBindings::ACT_END:
+      return LV_KEY_END;
+    case KeyBindings::ACT_PAGE_UP:
+    case KeyBindings::ACT_PAGE_DOWN:
+      this->scroll_page_(action == KeyBindings::ACT_PAGE_DOWN, from, modal);
+      return 0;
+    case KeyBindings::ACT_BACKSPACE:
+      return LV_KEY_BACKSPACE;
+    case KeyBindings::ACT_DELETE:
+      return LV_KEY_DEL;
+    default:
+      return 0;
+  }
+}
+
+lv_obj_t *LVHIDKeypadListener::focused_() const {
+  lv_group_t *group = lv_indev_get_group(this->drv_);
+  return group != nullptr ? lv_group_get_focused(group) : nullptr;
+}
+
+lv_obj_t *LVHIDKeypadListener::modal_() const {
+  lv_obj_t *top = lv_display_get_layer_top(this->parent_->get_disp());
+  if (top == nullptr)
+    return nullptr;
+  lv_area_t full;
+  lv_obj_get_coords(top, &full);
+  for (auto i = static_cast<int32_t>(lv_obj_get_child_count(top)) - 1; i >= 0; i--) {
+    lv_obj_t *child = lv_obj_get_child(top, i);
+    if (lv_obj_is_hidden(child))
+      continue;
+    lv_area_t area;
+    lv_obj_get_coords(child, &area);
+    if (area.x1 <= full.x1 && area.y1 <= full.y1 && area.x2 >= full.x2 && area.y2 >= full.y2)
+      return child;
+  }
+  return nullptr;
+}
+
+bool LVHIDKeypadListener::reachable_(lv_obj_t *obj, lv_obj_t *modal) const {
+  if (lv_obj_is_disabled(obj))
+    return false;
+  bool in_modal = false;
+  lv_obj_t *root = obj;
+  for (lv_obj_t *o = obj; o != nullptr; o = lv_obj_get_parent(o)) {
+    if (lv_obj_is_hidden(o))
+      return false;
+    in_modal = in_modal || o == modal;
+    root = o;
+  }
+  if (modal != nullptr)
+    return in_modal;
+  lv_display_t *disp = this->parent_->get_disp();
+  return root == lv_display_get_screen_active(disp) || root == lv_display_get_layer_top(disp);
+}
+
+void LVHIDKeypadListener::move_focus_(uint32_t direction, lv_obj_t *from, lv_obj_t *modal) {
+  lv_group_t *group = lv_indev_get_group(this->drv_);
+  if (group == nullptr)
+    return;
+  lv_area_t cur{};
+  if (from != nullptr)
+    lv_obj_get_coords(from, &cur);
+  const int32_t cx = (cur.x1 + cur.x2) / 2;
+  const int32_t cy = (cur.y1 + cur.y2) / 2;
+  lv_obj_t *best = nullptr;
+  bool best_aligned = false;
+  int64_t best_score = INT64_MAX;
+  const uint32_t count = lv_group_get_obj_count(group);
+  for (uint32_t i = 0; i < count; i++) {
+    lv_obj_t *obj = lv_group_get_obj_by_index(group, i);
+    if (obj == from || !this->reachable_(obj, modal))
+      continue;
+    lv_area_t area;
+    lv_obj_get_coords(obj, &area);
+    const int32_t ax = (area.x1 + area.x2) / 2;
+    const int32_t ay = (area.y1 + area.y2) / 2;
+    int64_t score;
+    bool aligned = false;
+    if (from == nullptr) {
+      // The first one: top-most, then left-most.
+      score = static_cast<int64_t>(area.y1) * 65536 + area.x1;
+    } else {
+      int32_t ahead, gap, offset;
+      switch (direction) {
+        case LV_KEY_RIGHT:
+          if (ax <= cx)
+            continue;
+          ahead = area.x1 - cur.x2;
+          gap = std::max(area.y1 - cur.y2, cur.y1 - area.y2);
+          offset = std::abs(ay - cy);
+          break;
+        case LV_KEY_LEFT:
+          if (ax >= cx)
+            continue;
+          ahead = cur.x1 - area.x2;
+          gap = std::max(area.y1 - cur.y2, cur.y1 - area.y2);
+          offset = std::abs(ay - cy);
+          break;
+        case LV_KEY_DOWN:
+          if (ay <= cy)
+            continue;
+          ahead = area.y1 - cur.y2;
+          gap = std::max(area.x1 - cur.x2, cur.x1 - area.x2);
+          offset = std::abs(ax - cx);
+          break;
+        default:  // LV_KEY_UP
+          if (ay >= cy)
+            continue;
+          ahead = cur.y1 - area.y2;
+          gap = std::max(area.x1 - cur.x2, cur.x1 - area.x2);
+          offset = std::abs(ax - cx);
+          break;
+      }
+      // In line with the focused one (overlapping across the direction) wins; then the nearest.
+      ahead = std::max<int32_t>(ahead, 0);
+      aligned = gap <= 0;
+      score = aligned ? static_cast<int64_t>(ahead) * 4 + offset : static_cast<int64_t>(ahead) + 2LL * gap;
+    }
+    if ((aligned && !best_aligned) || (aligned == best_aligned && score < best_score)) {
+      best = obj;
+      best_aligned = aligned;
+      best_score = score;
+    }
+  }
+  if (best != nullptr)
+    lv_group_focus_obj(best);
+}
+
+void LVHIDKeypadListener::step_focus_(bool forward, lv_obj_t *from, lv_obj_t *modal) {
+  lv_group_t *group = lv_indev_get_group(this->drv_);
+  if (group == nullptr)
+    return;
+  const auto count = static_cast<int32_t>(lv_group_get_obj_count(group));
+  int32_t start = forward ? -1 : 0;
+  for (int32_t i = 0; from != nullptr && i < count; i++) {
+    if (lv_group_get_obj_by_index(group, i) == from)
+      start = i;
+  }
+  for (int32_t n = 1; n <= count; n++) {
+    const int32_t index = ((start + (forward ? n : -n)) % count + count) % count;
+    lv_obj_t *obj = lv_group_get_obj_by_index(group, index);
+    if (obj != from && this->reachable_(obj, modal)) {
+      lv_group_focus_obj(obj);
+      return;
+    }
+  }
+}
+
+void LVHIDKeypadListener::scroll_page_(bool down, lv_obj_t *from, lv_obj_t *modal) {
+  if (from == nullptr) {
+    this->move_focus_(0, nullptr, modal);
+    return;
+  }
+  lv_obj_t *list = nullptr;
+  for (lv_obj_t *o = lv_obj_get_parent(from); o != nullptr; o = lv_obj_get_parent(o)) {
+    if (lv_obj_is_scrollable(o) && (lv_obj_get_scroll_dir(o) & LV_DIR_VER) != 0 &&
+        lv_obj_get_scroll_top(o) + lv_obj_get_scroll_bottom(o) > 0) {
+      list = o;
+      break;
+    }
+  }
+  lv_group_t *group = lv_indev_get_group(this->drv_);
+  if (list == nullptr || group == nullptr)
+    return;
+  lv_area_t before;
+  lv_obj_get_coords(from, &before);
+  const int32_t page = lv_obj_get_content_height(list);
+  lv_obj_scroll_by_bounded(list, 0, down ? -page : page, LV_ANIM_OFF);
+  const int32_t cx = (before.x1 + before.x2) / 2;
+  const int32_t cy = (before.y1 + before.y2) / 2;
+  lv_obj_t *best = nullptr;
+  int64_t best_distance = INT64_MAX;
+  const uint32_t count = lv_group_get_obj_count(group);
+  for (uint32_t i = 0; i < count; i++) {
+    lv_obj_t *obj = lv_group_get_obj_by_index(group, i);
+    if (!this->reachable_(obj, modal))
+      continue;
+    bool inside = false;
+    for (lv_obj_t *o = lv_obj_get_parent(obj); o != nullptr && !inside; o = lv_obj_get_parent(o))
+      inside = o == list;
+    if (!inside)
+      continue;
+    lv_area_t area;
+    lv_obj_get_coords(obj, &area);
+    const int64_t distance = std::abs((area.y1 + area.y2) / 2 - cy) + std::abs((area.x1 + area.x2) / 2 - cx);
+    if (distance < best_distance) {
+      best = obj;
+      best_distance = distance;
+    }
+  }
+  if (best != nullptr)
+    lv_group_focus_obj(best);
+}
+
+LVHIDPointerListener::LVHIDPointerListener(hid::HIDInput *input, uint16_t long_press_time,
+                                           uint16_t long_press_repeat_time, LvglComponent *parent) {
+  this->set_parent(parent);
+  this->drv_ = lv_indev_create();
+  lv_indev_set_type(this->drv_, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_display(this->drv_, parent->get_disp());
+  lv_indev_set_long_press_time(this->drv_, long_press_time);
+  lv_indev_set_long_press_repeat_time(this->drv_, long_press_repeat_time);
+  lv_indev_set_user_data(this->drv_, this);
+  if (parent->get_key_pointer() == nullptr)
+    parent->set_key_pointer(this);
+  lv_indev_set_read_cb(this->drv_, [](lv_indev_t *d, lv_indev_data_t *data) {
+    auto *l = static_cast<LVHIDPointerListener *>(lv_indev_get_user_data(d));
+    const bool pad = l->pad_read_();
+    if (l->key_mode_)
+      l->key_read_();
+    data->point.x = l->x_;
+    data->point.y = l->y_;
+    data->state = l->pressed_ || l->press_unread_ || l->key_pressed_ || pad ? LV_INDEV_STATE_PRESSED
+                                                                            : LV_INDEV_STATE_RELEASED;
+    l->press_unread_ = false;
+    if (l->hide_after_ != 0 && l->cursor_ != nullptr && !l->pressed_ && !pad &&
+        millis() - l->last_motion_ > l->hide_after_ && !lv_obj_is_hidden(l->cursor_))
+      lv_obj_set_hidden(l->cursor_, true);
+  });
+  this->add_input(input);
+}
+
+void LVHIDPointerListener::add_input(hid::HIDInput *input) {
+  input->add_on_pointer_callback([this](int16_t dx, int16_t dy, int16_t wheel, int16_t pan, uint8_t buttons) {
+    this->move_(dx, dy, wheel, pan, buttons);
+  });
+  this->add_pad_touch_input(input);
+}
+
+void LVHIDPointerListener::add_pad_touch_input(hid::HIDInput *input) {
+  input->add_on_control_callback(
+      [this](uint16_t page, uint16_t usage, int32_t value) { this->pad_control_(page, usage, value); });
+  input->add_on_key_event_callback(
+      [this](uint16_t page, uint16_t usage, bool down) { this->pad_key_(page, usage, down); });
+}
+
+void LVHIDPointerListener::pad_reset_() {
+  this->pad_dx_ = this->pad_dy_ = this->pad_sx_ = this->pad_sy_ = 0;
+  this->pad_tap_ = this->pad_tap_shown_ = false;
+}
+
+void LVHIDPointerListener::pad_control_(uint16_t page, uint16_t usage, int32_t value) {
+  if (page != hid::PAGE_DIGITIZER)
+    return;
+  const bool active = this->pad_touch_ && !this->parent_->is_paused();
+  if (!active)
+    this->pad_reset_();
+  for (uint8_t i = 0; i < 2; i++) {
+    PadFinger &finger = this->pad_fingers_[i];
+    int32_t dx = 0;
+    int32_t dy = 0;
+    if (usage == hid::USAGE_FINGER_DOWN[i]) {
+      const uint8_t before = this->pad_fingers_[0].down + this->pad_fingers_[1].down;
+      finger = {finger.x, finger.y, value != 0, false, false};
+      const uint8_t now = this->pad_fingers_[0].down + this->pad_fingers_[1].down;
+      if (before == 0 && now != 0) {
+        this->pad_since_ = millis();
+        this->pad_moved_ = 0;
+        this->pad_most_ = 0;
+        this->pad_no_tap_ = this->pad_button_;
+      }
+      this->pad_most_ = std::max(this->pad_most_, now);
+      if (active && now == 0 && before != 0 && this->pad_most_ == 1 && !this->pad_no_tap_ &&
+          this->pad_moved_ < PAD_TAP_MOVE && millis() - this->pad_since_ < PAD_TAP_MS)
+        this->pad_tap_ = true;
+      return;
+    }
+    if (usage == hid::USAGE_FINGER_X[i]) {
+      if (finger.has_x)
+        dx = value - finger.x;
+      finger.x = value;
+      finger.has_x = true;
+    } else if (usage == hid::USAGE_FINGER_Y[i]) {
+      if (finger.has_y)
+        dy = value - finger.y;
+      finger.y = value;
+      finger.has_y = true;
+    } else {
+      continue;
+    }
+    if (!active)
+      return;
+    this->pad_moved_ += std::abs(dx) + std::abs(dy);
+    // Two fingers scroll by their mean motion, one moves the pointer.
+    if (this->pad_fingers_[0].down && this->pad_fingers_[1].down) {
+      this->pad_sx_ += dx;
+      this->pad_sy_ += dy;
+    } else {
+      this->pad_dx_ += dx;
+      this->pad_dy_ += dy;
+    }
+    return;
+  }
+}
+
+void LVHIDPointerListener::pad_key_(uint16_t page, uint16_t usage, bool down) {
+  // hid::PAD_TOUCHPAD's button.
+  static constexpr uint16_t TOUCHPAD_BUTTON = __builtin_ctz(hid::PAD_TOUCHPAD) + 1;
+  if (page != hid::PAGE_BUTTON || usage != TOUCHPAD_BUTTON)
+    return;
+  this->pad_button_ = down && this->pad_touch_ && !this->parent_->is_paused();
+  if (down)
+    this->pad_no_tap_ = true;
+}
+
+bool LVHIDPointerListener::pad_read_() {
+  if (!this->pad_touch_)
+    return false;
+  if (this->pad_capture_ != nullptr && lv_obj_get_screen(this->pad_capture_) == lv_screen_active() &&
+      lv_obj_is_visible(this->pad_capture_)) {
+    this->pad_reset_();
+    return false;
+  }
+  lv_display_t *disp = this->parent_->get_disp();
+  const int32_t width = lv_display_get_horizontal_resolution(disp);
+  const int32_t height = lv_display_get_vertical_resolution(disp);
+  if (this->pad_dx_ != 0 || this->pad_dy_ != 0) {
+    // A touchpad width is the display's width.
+    const float px = static_cast<float>(this->pad_dx_) * width / 65535.0f;
+    const float py = static_cast<float>(this->pad_dy_) * width / 65535.0f;
+    this->pad_dx_ = this->pad_dy_ = 0;
+    float factor = this->speed_;
+    if (this->acceleration_)
+      factor *= std::min(3.0f, 1.0f + (std::abs(px) + std::abs(py)) / 20.0f);
+    const float fx = px * factor + this->pad_rest_x_;
+    const float fy = py * factor + this->pad_rest_y_;
+    const auto mx = static_cast<int32_t>(fx);
+    const auto my = static_cast<int32_t>(fy);
+    this->pad_rest_x_ = fx - mx;
+    this->pad_rest_y_ = fy - my;
+    this->x_ = std::clamp<int32_t>(this->x_ + mx, 0, width - 1);
+    this->y_ = std::clamp<int32_t>(this->y_ + my, 0, height - 1);
+    this->last_motion_ = millis();
+    if (this->cursor_ != nullptr && lv_obj_is_hidden(this->cursor_))
+      lv_obj_set_hidden(this->cursor_, false);
+  }
+  // The content follows the fingers (reversed by the reverse wheel setting); what is below a pixel
+  // waits for the next read. Both fingers' motion is gathered: halved.
+  const int32_t sx = this->pad_sx_ * width / (2 * 65535);
+  const int32_t sy = this->pad_sy_ * width / (2 * 65535);
+  if (sx != 0 || sy != 0) {
+    this->pad_sx_ -= sx * 2 * 65535 / width;
+    this->pad_sy_ -= sy * 2 * 65535 / width;
+    const int32_t sign = this->reverse_wheel_ ? -1 : 1;
+    lv_point_t point{this->x_, this->y_};
+    for (lv_obj_t *obj = lv_indev_search_obj(lv_screen_active(), &point); obj != nullptr; obj = lv_obj_get_parent(obj)) {
+      if (lv_obj_is_scrollable(obj)) {
+        lv_obj_scroll_by_bounded(obj, sign * sx, sign * sy, LV_ANIM_OFF);
+        break;
+      }
+    }
+  }
+  // A tap is pressed for one read, let go at the next.
+  if (this->pad_tap_shown_) {
+    this->pad_tap_ = this->pad_tap_shown_ = false;
+  } else if (this->pad_tap_) {
+    this->pad_tap_shown_ = true;
+    return true;
+  }
+  return this->pad_button_;
+}
+
+void LVHIDPointerListener::set_key_mode(bool on) {
+  this->key_mode_ = on;
+  for (KeyHeld &held : this->keys_)
+    held = {};
+  this->key_pressed_ = false;
+  if (on && this->cursor_ != nullptr && !this->parent_->is_paused()) {
+    this->last_motion_ = millis();
+    if (lv_obj_is_hidden(this->cursor_))
+      lv_obj_set_hidden(this->cursor_, false);
+  }
+}
+
+void LVHIDPointerListener::key_press(uint32_t code, uint32_t key) {
+  if (key == LV_KEY_ENTER) {
+    this->key_pressed_ = true;
+  } else {
+    bool any = false;
+    for (const KeyHeld &held : this->keys_)
+      any = any || (held.code != 0 && held.key != LV_KEY_ENTER);
+    if (!any)
+      this->key_since_ = millis();
+  }
+  for (KeyHeld &held : this->keys_) {
+    if (held.code == 0) {
+      held = {code, key};
+      break;
+    }
+  }
+  this->last_motion_ = millis();
+  if (this->cursor_ != nullptr && lv_obj_is_hidden(this->cursor_))
+    lv_obj_set_hidden(this->cursor_, false);
+}
+
+void LVHIDPointerListener::key_release(uint32_t code) {
+  for (KeyHeld &held : this->keys_) {
+    if (held.code == code) {
+      if (held.key == LV_KEY_ENTER)
+        this->key_pressed_ = false;
+      held = {};
+    }
+  }
+}
+
+// Every read while a direction is held: a step that way, faster once held long enough.
+void LVHIDPointerListener::key_read_() {
+  int32_t dx = 0;
+  int32_t dy = 0;
+  for (const KeyHeld &held : this->keys_) {
+    if (held.code == 0)
+      continue;
+    dx += held.key == LV_KEY_RIGHT ? 1 : held.key == LV_KEY_LEFT ? -1 : 0;
+    dy += held.key == LV_KEY_DOWN ? 1 : held.key == LV_KEY_UP ? -1 : 0;
+  }
+  if (dx == 0 && dy == 0)
+    return;
+  const uint32_t held_ms = millis() - this->key_since_;
+  float factor = 1.0f;
+  if (held_ms > this->key_after_ms_ && this->key_most_ > 1) {
+    const uint32_t ramp = this->key_after_ms_ < 2000 ? 2000 - this->key_after_ms_ : 1;
+    factor += (this->key_most_ - 1) * std::min(1.0f, static_cast<float>(held_ms - this->key_after_ms_) / ramp);
+  }
+  const auto step = static_cast<int32_t>(this->key_step_ * factor);
+  lv_display_t *disp = this->parent_->get_disp();
+  this->x_ = std::clamp<int32_t>(this->x_ + dx * step, 0, lv_display_get_horizontal_resolution(disp) - 1);
+  this->y_ = std::clamp<int32_t>(this->y_ + dy * step, 0, lv_display_get_vertical_resolution(disp) - 1);
+  this->last_motion_ = millis();
+}
+
+void LVHIDPointerListener::set_cursor_(lv_obj_t *cursor) {
+  lv_obj_set_clickable(cursor, false);
+  lv_indev_set_cursor(this->drv_, cursor);
+  this->cursor_ = cursor;
+  if (this->hide_after_ != 0)
+    lv_obj_set_hidden(cursor, true);  // until the pointer first moves
+}
+
+void LVHIDPointerListener::set_hide_after(uint32_t ms) {
+  this->hide_after_ = ms;
+  if (ms != 0 && this->cursor_ != nullptr)
+    lv_obj_set_hidden(this->cursor_, true);
+}
+
+#ifdef USE_LVGL_IMAGE
+void LVHIDPointerListener::set_cursor_image(const void *src) {
+  lv_obj_t *cursor = lv_image_create(lv_layer_sys());
+  lv_image_set_src(cursor, src);
+  this->set_cursor_(cursor);
+}
+#endif
+
+void LVHIDPointerListener::set_default_cursor() {
+  this->own_cursor_ = true;
+  this->set_cursor_look(0, 1);
+}
+
+// The arrow cursor: a white triangle on a dark one a pixel larger, its tip at the pointer.
+static void draw_arrow_cursor(lv_event_t *e) {
+  lv_obj_t *obj = lv_event_get_current_target_obj(e);
+  lv_layer_t *layer = lv_event_get_layer(e);
+  lv_area_t a;
+  lv_obj_get_coords(obj, &a);
+  const int32_t h = lv_area_get_height(&a) - 3;
+  const int32_t w = h * 3 / 4;
+  lv_draw_triangle_dsc_t dsc;
+  lv_draw_triangle_dsc_init(&dsc);
+  dsc.opa = LV_OPA_COVER;
+  for (int32_t edge = 1; edge >= 0; edge--) {
+    dsc.color = edge != 0 ? lv_color_black() : lv_color_white();
+    dsc.p[0].x = a.x1 + 1 - edge;
+    dsc.p[0].y = a.y1 + 1 - 2 * edge;
+    dsc.p[1].x = a.x1 + 1 - edge;
+    dsc.p[1].y = a.y1 + 1 + h + edge;
+    dsc.p[2].x = a.x1 + 1 + w + 2 * edge;
+    dsc.p[2].y = a.y1 + 1 + w + edge;
+    lv_draw_triangle(layer, &dsc);
+  }
+}
+
+void LVHIDPointerListener::set_cursor_look(uint8_t style, uint8_t size) {
+  if (!this->own_cursor_)
+    return;  // a configured cursor image stays as it is
+  this->look_style_ = style;
+  this->look_size_ = std::min<uint8_t>(size, 2);
+  // Nothing of LVGL while it is paused: the next motion (LVGL runs again) makes it.
+  this->look_pending_ = this->parent_->is_paused();
+  if (!this->look_pending_)
+    this->apply_look_();
+}
+
+void LVHIDPointerListener::apply_look_() {
+  this->look_pending_ = false;
+  const uint8_t style = this->look_style_;
+  static constexpr int32_t DIAMETER[3] = {10, 14, 20};
+  const int32_t d = DIAMETER[this->look_size_];
+  lv_obj_t *old = this->cursor_;
+  const bool shown = old != nullptr && !lv_obj_is_hidden(old);
+  lv_obj_t *cursor = lv_obj_create(lv_layer_sys());
+  lv_obj_remove_style_all(cursor);
+  if (style >= 2) {
+    const int32_t h = d * 3 / 2;
+    lv_obj_set_size(cursor, h * 3 / 4 + 4, h + 4);
+    lv_obj_add_event_cb(cursor, draw_arrow_cursor, LV_EVENT_DRAW_MAIN, nullptr);
+  } else {
+    // Dot and ring: centred on the point
+    lv_obj_set_size(cursor, d, d);
+    lv_obj_set_style_translate_x(cursor, -d / 2, 0);
+    lv_obj_set_style_translate_y(cursor, -d / 2, 0);
+    lv_obj_set_style_radius(cursor, LV_RADIUS_CIRCLE, 0);
+    if (style == 0) {
+      lv_obj_set_style_bg_opa(cursor, LV_OPA_COVER, 0);
+      lv_obj_set_style_bg_color(cursor, lv_color_white(), 0);
+      lv_obj_set_style_border_width(cursor, 2, 0);
+      lv_obj_set_style_border_color(cursor, lv_color_black(), 0);
+    } else {
+      lv_obj_set_style_border_width(cursor, 3, 0);
+      lv_obj_set_style_border_color(cursor, lv_color_white(), 0);
+      lv_obj_set_style_outline_width(cursor, 1, 0);
+      lv_obj_set_style_outline_color(cursor, lv_color_black(), 0);
+      lv_obj_set_style_outline_opa(cursor, LV_OPA_COVER, 0);
+    }
+  }
+  this->set_cursor_(cursor);
+  if (shown)
+    lv_obj_set_hidden(cursor, false);
+  if (old != nullptr)
+    lv_obj_delete(old);
+}
+
+void LVHIDPointerListener::long_press_here() {
+  if (this->parent_->is_paused())
+    return;
+  lv_point_t point{this->x_, this->y_};
+  lv_obj_t *obj = lv_indev_search_obj(lv_layer_top(), &point);
+  if (obj == nullptr || obj == lv_layer_top())
+    obj = lv_indev_search_obj(lv_screen_active(), &point);
+  for (; obj != nullptr; obj = lv_obj_get_parent(obj)) {
+    if (lv_obj_is_clickable(obj)) {
+      lv_obj_send_event(obj, LV_EVENT_LONG_PRESSED, nullptr);
+      return;
+    }
+  }
+}
+
+void LVHIDPointerListener::move_(int16_t dx, int16_t dy, int16_t wheel, int16_t pan, uint8_t buttons) {
+  if (this->parent_->is_paused()) {
+    LvglComponent::PausedInput *taker = this->parent_->get_paused_input();
+    if (taker != nullptr && taker->paused_pointer(dx, dy, wheel, buttons))
+      return;
+    if (buttons == 0)
+      this->parent_->maybe_wakeup();
+    return;
+  }
+  this->last_motion_ = millis();
+  if (this->cursor_ != nullptr && lv_obj_is_hidden(this->cursor_))
+    lv_obj_set_hidden(this->cursor_, false);
+  if (this->look_pending_)
+    this->apply_look_();
+  lv_display_t *disp = this->parent_->get_disp();
+  float factor = this->speed_;
+  if (this->acceleration_)
+    factor *= std::min(3.0f, 1.0f + static_cast<float>(std::abs(dx) + std::abs(dy)) / 20.0f);
+  const float fx = dx * factor + this->rest_x_;
+  const float fy = dy * factor + this->rest_y_;
+  const auto mx = static_cast<int32_t>(fx);
+  const auto my = static_cast<int32_t>(fy);
+  this->rest_x_ = fx - mx;
+  this->rest_y_ = fy - my;
+  this->x_ = std::clamp<int32_t>(this->x_ + mx, 0, lv_display_get_horizontal_resolution(disp) - 1);
+  this->y_ = std::clamp<int32_t>(this->y_ + my, 0, lv_display_get_vertical_resolution(disp) - 1);
+  const uint8_t primary = this->left_handed_ ? 0x02 : 0x01;
+  const uint8_t second = this->left_handed_ ? 0x01 : 0x02;
+  this->pressed_ = (buttons & primary) != 0;
+  if (this->pressed_)
+    this->press_unread_ = true;
+  const uint8_t changed = buttons ^ this->last_buttons_;
+  this->last_buttons_ = buttons;
+  if (changed & second)
+    this->button_cb_.call(2, (buttons & second) != 0);
+  for (uint8_t bit = 2; bit < 5; bit++) {  // middle, side 4, side 5
+    if (changed & (1u << bit))
+      this->button_cb_.call(bit + 1, ((buttons >> bit) & 1) != 0);
+  }
+  if (wheel == 0 && pan == 0)
+    return;
+  if (this->reverse_wheel_)
+    wheel = -wheel;
+  lv_point_t point{this->x_, this->y_};
+  for (lv_obj_t *obj = lv_indev_search_obj(lv_screen_active(), &point); obj != nullptr; obj = lv_obj_get_parent(obj)) {
+    if (lv_obj_is_scrollable(obj)) {
+      const int32_t step = WHEEL_LINE * this->wheel_lines_;
+      lv_obj_scroll_by_bounded(obj, -pan * step, wheel * step, LV_ANIM_ON);
+      break;
+    }
+  }
+}
+#endif  // USE_LVGL_HID
+
 #if defined(USE_LVGL_DROPDOWN) || defined(LV_USE_ROLLER)
 std::string LvSelectable::get_selected_text() {
   auto selected = this->get_selected_index();
@@ -383,21 +1515,21 @@ std::string LvSelectable::get_selected_text() {
   return this->options_[selected];
 }
 
-static std::string join_string(std::vector<std::string> options) {
+static std::string join_string(const FixedVector<const char *> &options) {
   return std::accumulate(
       options.begin(), options.end(), std::string(),
-      [](const std::string &a, const std::string &b) -> std::string { return a + (!a.empty() ? "\n" : "") + b; });
+      [](const std::string &a, const char *b) -> std::string { return a + (!a.empty() ? "\n" : "") + b; });
 }
 
 void LvSelectable::set_selected_text(const std::string &text, lv_anim_enable_t anim) {
-  auto index = std::find(this->options_.begin(), this->options_.end(), text);
+  auto *index = std::find(this->options_.begin(), this->options_.end(), text);
   if (index != this->options_.end()) {
     this->set_selected_index(index - this->options_.begin(), anim);
-    lv_obj_send_event(this->obj, lv_api_event, nullptr);
+    lv_obj_send_event(this->obj, lv_update_event, nullptr);
   }
 }
 
-void LvSelectable::set_options(std::vector<std::string> options) {
+void LvSelectable::set_options(FixedVector<const char *> options) {
   auto index = this->get_selected_index();
   if (index >= options.size())
     index = options.size() - 1;
@@ -420,7 +1552,7 @@ void LvButtonMatrixType::set_obj(lv_obj_t *lv_obj) {
         auto key_idx = lv_buttonmatrix_get_selected_button(self->obj);
         if (key_idx == LV_BUTTONMATRIX_BUTTON_NONE)
           return;
-        if (self->key_map_.count(key_idx) != 0) {
+        if (self->key_map_.contains(key_idx)) {
           self->send_key_(self->key_map_[key_idx]);
           return;
         }
@@ -435,7 +1567,9 @@ void LvButtonMatrixType::set_obj(lv_obj_t *lv_obj) {
 
 #ifdef USE_LVGL_KEYBOARD
 static const char *const KB_SPECIAL_KEYS[] = {
-    "abc", "ABC", "1#",
+    "abc",
+    "ABC",
+    "1#",
     // maybe add other special keys here
 };
 
@@ -466,22 +1600,24 @@ void LvKeyboardType::set_obj(lv_obj_t *lv_obj) {
 #endif  // USE_LVGL_KEYBOARD
 
 void LvglComponent::draw_end_() {
+#ifdef USE_LVGL_DRAW_END_TRIGGER
   if (this->draw_end_callback_ != nullptr)
-    this->draw_end_callback_->trigger();
+    this->draw_end_callback_();
+#endif
+  // Only reachable once the display is idle again: while busy, the display's refr_timer_ is
+  // paused (see loop()), so LVGL never renders/flushes and this event never fires.
   if (this->update_when_display_idle_) {
     for (auto *disp : this->displays_)
       disp->update();
   }
 }
 
-bool LvglComponent::is_paused() const {
-  if (this->paused_)
-    return true;
-  if (this->update_when_display_idle_) {
-    for (auto *disp : this->displays_) {
-      if (!disp->is_idle())
-        return true;
-    }
+bool LvglComponent::displays_busy_() const {
+  if (!this->update_when_display_idle_)
+    return false;
+  for (auto *disp : this->displays_) {
+    if (!disp->is_idle())
+      return true;
   }
   return false;
 }
@@ -490,27 +1626,28 @@ void LvglComponent::write_random_() {
   int iterations = 6 - lv_display_get_inactive_time(this->disp_) / 60000;
   if (iterations <= 0)
     iterations = 1;
+  int16_t width = lv_display_get_horizontal_resolution(this->disp_);
+  int16_t height = lv_display_get_vertical_resolution(this->disp_);
   while (iterations-- != 0) {
-    auto col = random_uint32() % this->width_;
+    int32_t col = random_uint32() % width;
     col = col / this->draw_rounding * this->draw_rounding;
-    auto row = random_uint32() % this->height_;
+    int32_t row = random_uint32() % height;
     row = row / this->draw_rounding * this->draw_rounding;
-    auto size = (random_uint32() % 32) / this->draw_rounding * this->draw_rounding - 1;
-    lv_area_t area;
-    area.x1 = col;
-    area.y1 = row;
-    area.x2 = col + size;
-    area.y2 = row + size;
-    if (area.x2 >= this->width_)
-      area.x2 = this->width_ - 1;
-    if (area.y2 >= this->height_)
-      area.y2 = this->height_ - 1;
+    // size will be between 8 and 32, and a multiple of draw_rounding
+    int32_t size = (random_uint32() % 25 + 8) / this->draw_rounding * this->draw_rounding;
+    lv_area_t area{.x1 = col, .y1 = row, .x2 = col + size - 1, .y2 = row + size - 1};
+    // clip to display bounds just in case
+    if (area.x2 >= width)
+      area.x2 = width - 1;
+    if (area.y2 >= height)
+      area.y2 = height - 1;
 
+    // line_len can't exceed 1024, and minimum buffer size is 2048, so this won't overflow the buffer
     size_t line_len = lv_area_get_width(&area) * lv_area_get_height(&area) / 2;
     for (size_t i = 0; i != line_len; i++) {
-      ((uint32_t *) (this->draw_buf_))[i] = random_uint32();
+      reinterpret_cast<uint32_t *>(this->draw_buf_)[i] = random_uint32();
     }
-    this->draw_buffer_(&area, (lv_color_data *) this->draw_buf_);
+    this->draw_buffer_(&area, reinterpret_cast<lv_color_data *>(this->draw_buf_));
   }
 }
 
@@ -533,39 +1670,75 @@ void LvglComponent::write_random_() {
  *                      multiple of 2, and so on.
  * @param resume_on_input if true, this component will resume rendering when the user
  *                         presses a key or clicks on the screen.
+ * @param rotation_type What rotation type to use, if any
  */
 LvglComponent::LvglComponent(std::vector<display::Display *> displays, float buffer_frac, bool full_refresh,
-                             int draw_rounding, bool resume_on_input, bool update_when_display_idle)
+                             int draw_rounding, bool resume_on_input, bool update_when_display_idle,
+                             RotationType rotation_type)
     : draw_rounding(draw_rounding),
       displays_(std::move(displays)),
       buffer_frac_(buffer_frac),
       full_refresh_(full_refresh),
       resume_on_input_(resume_on_input),
-      update_when_display_idle_(update_when_display_idle) {
+      update_when_display_idle_(update_when_display_idle),
+      rotation_type_(rotation_type) {
   this->disp_ = lv_display_create(240, 240);
 }
+
+void LvglComponent::set_resolution_() const {
+  int32_t width = this->width_;
+  int32_t height = this->height_;
+  if (this->rotation_ == display::DISPLAY_ROTATION_90_DEGREES ||
+      this->rotation_ == display::DISPLAY_ROTATION_270_DEGREES) {
+    std::swap(width, height);
+  }
+  ESP_LOGD(TAG, "Setting resolution to %u x %u (rotation %d)", (unsigned) width, (unsigned) height,
+           (int) this->rotation_);
+  if (this->rotation_type_ == RotationType::ROTATION_HARDWARE) {
+    for (auto *display : this->displays_)
+      display->set_rotation(this->rotation_);
+  }
+  lv_display_set_resolution(this->disp_, width, height);
+}
+
+#ifdef USE_LVGL_ORIENTATION_TRIGGER
+void LvglComponent::update_orientation_() {
+  // A square display is treated as landscape.
+  auto orientation = this->get_width() >= this->get_height() ? Orientation::LANDSCAPE : Orientation::PORTRAIT;
+  if (orientation == this->orientation_)
+    return;
+  this->orientation_ = orientation;
+  auto *callback = orientation == Orientation::LANDSCAPE ? this->landscape_callback_ : this->portrait_callback_;
+  if (callback != nullptr)
+    callback();
+}
+#endif
 
 void LvglComponent::setup() {
   auto *display = this->displays_[0];
   auto rounding = this->draw_rounding;
+  this->width_ = display->get_native_width();
+  this->height_ = display->get_native_height();
   // cater for displays with dimensions that don't divide by the required rounding
-  this->width_ = display->get_width();
-  this->height_ = display->get_height();
-  auto width = (display->get_width() + rounding - 1) / rounding * rounding;
-  auto height = (display->get_height() + rounding - 1) / rounding * rounding;
+  auto width = (this->width_ + rounding - 1) / rounding * rounding;
+  auto height = (this->height_ + rounding - 1) / rounding * rounding;
   auto frac = this->buffer_frac_;
   if (frac == 0)
     frac = 1;
-  auto buf_bytes = width * height / frac * LV_COLOR_DEPTH / 8;
+  // LVGL will round an area's size up to LV_DRAW_BUF_ALIGN, so the buffer must be a multiple of it
+  size_t buf_bytes =
+      LV_ROUND_UP(clamp_at_least(width * height / frac * LV_COLOR_DEPTH / 8, MIN_BUFFER_SIZE), LV_DRAW_BUF_ALIGN);
   void *buffer = nullptr;
-  // CRITICAL: Always use lv_malloc_core() which guarantees 64-byte alignment
-  // Don't use malloc() as it may not be aligned correctly for LVGL 9.5
-  buffer = lv_malloc_core(buf_bytes);  // NOLINT
+  // for small buffers, try to allocate in internal memory first to improve performance
+  if (this->buffer_frac_ >= MIN_BUFFER_FRAC / 2)
+    buffer = lv_alloc_draw_buf(buf_bytes, true);  // NOLINT
+  if (buffer == nullptr)
+    buffer = lv_alloc_draw_buf(buf_bytes, false);  // NOLINT
   // if specific buffer size not set and can't get 100%, try for a smaller one
   if (buffer == nullptr && this->buffer_frac_ == 0) {
     frac = MIN_BUFFER_FRAC;
-    buf_bytes /= MIN_BUFFER_FRAC;
-    buffer = lv_malloc_core(buf_bytes);  // NOLINT
+    buf_bytes = LV_ROUND_UP(buf_bytes / MIN_BUFFER_FRAC, LV_DRAW_BUF_ALIGN);
+    buffer = lv_alloc_draw_buf(buf_bytes, false);  // NOLINT
   }
   this->buffer_frac_ = frac;
   if (buffer == nullptr) {
@@ -574,34 +1747,47 @@ void LvglComponent::setup() {
     return;
   }
   this->draw_buf_ = static_cast<uint8_t *>(buffer);
-  lv_display_set_resolution(this->disp_, this->width_, this->height_);
-  lv_display_set_color_format(this->disp_, LV_COLOR_FORMAT_RGB565);
-  // CRITICAL: Set user_data BEFORE flush_cb, as flush_cb uses user_data
-  lv_display_set_user_data(this->disp_, this);
+  this->set_resolution_();
+  lv_display_set_color_format(this->disp_, LV_COLOR_FORMAT_DEFAULT);
   lv_display_set_flush_cb(this->disp_, static_flush_cb);
+  lv_display_set_user_data(this->disp_, this);
   lv_display_add_event_cb(this->disp_, rounder_cb, LV_EVENT_INVALIDATE_AREA, this);
-  // CRITICAL FIX: Do NOT call lv_display_set_buffers() here!
-  // It can trigger immediate rendering which deadlocks because loop() hasn't started yet.
-  // Store buf_bytes for delayed configuration in loop()
-  this->buf_bytes_ = buf_bytes;
-  this->rotation = display->get_rotation();
-  if (this->rotation != display::DISPLAY_ROTATION_0_DEGREES) {
-    this->rotate_buf_ = static_cast<lv_color_t *>(lv_malloc_core(buf_bytes));  // NOLINT
+  lv_display_set_buffers(this->disp_, this->draw_buf_, nullptr, buf_bytes,
+                         this->full_refresh_ ? LV_DISPLAY_RENDER_MODE_FULL : LV_DISPLAY_RENDER_MODE_PARTIAL);
+  if (this->rotation_type_ == ROTATION_SOFTWARE) {
+    this->rotate_buf_ = static_cast<lv_color_t *>(lv_alloc_draw_buf(buf_bytes, false));  // NOLINT
     if (this->rotate_buf_ == nullptr) {
       this->status_set_error(LOG_STR("Memory allocation failure"));
       this->mark_failed();
       return;
     }
+#ifdef USE_ESP32_VARIANT_ESP32P4
+    ppa_client_config_t ppa_config{};
+    ppa_config.oper_type = PPA_OPERATION_SRM;
+    ppa_config.max_pending_trans_num = 1;
+    if (ppa_register_client(&ppa_config, &this->ppa_client_) != ESP_OK) {
+      ESP_LOGW(TAG, "PPA client registration failed, using software rotation");
+      this->ppa_client_ = nullptr;
+    }
+#endif
   }
+#ifdef USE_LVGL_DRAW_START_TRIGGER
   if (this->draw_start_callback_ != nullptr) {
     lv_display_add_event_cb(this->disp_, render_start_cb, LV_EVENT_RENDER_START, this);
   }
-  if (this->draw_end_callback_ != nullptr || this->update_when_display_idle_) {
+#endif
+  bool render_end = this->update_when_display_idle_;
+#ifdef USE_LVGL_DRAW_END_TRIGGER
+  render_end |= this->draw_end_callback_ != nullptr;
+#endif
+  if (render_end) {
     lv_display_add_event_cb(this->disp_, render_end_cb, LV_EVENT_REFR_READY, this);
   }
+  this->refr_timer_ = lv_display_get_refr_timer(this->disp_);
+  lv_timer_set_period(this->refr_timer_, this->refr_timer_period_);
 #if LV_USE_LOG
   lv_log_register_print_cb([](lv_log_level_t level, const char *buf) {
-    auto next = strchr(buf, ')');
+    auto *next = strchr(buf, ')');
     if (next != nullptr)
       buf = next + 1;
     while (isspace(*buf))
@@ -611,21 +1797,11 @@ void LvglComponent::setup() {
     esp_log_printf_(LOG_LEVEL_MAP[level], TAG, 0, "%.*s", (int) strlen(buf) - 1, buf);
   });
 #endif
-  // Rotation will be handled by our drawing function, so reset the display rotation.
-  for (auto *disp : this->displays_)
-    disp->set_rotation(display::DISPLAY_ROTATION_0_DEGREES);
-
-  // CRITICAL: Configure buffers BEFORE show_page() so that the FreeRTOS draw
-  // thread (spawned by lv_init() when LV_USE_OS=LV_OS_FREERTOS) never attempts
-  // a flush before the display has buffers attached.  The previous ordering
-  // (show_page → set_buffers) caused an immediate render dispatch on the draw
-  // thread that raced with buffer setup and reliably crashed on ESP32-P4.
-  lv_display_set_buffers(this->disp_, this->draw_buf_, nullptr, this->buf_bytes_,
-                         this->full_refresh_ ? LV_DISPLAY_RENDER_MODE_FULL : LV_DISPLAY_RENDER_MODE_PARTIAL);
-  this->buffers_configured_ = true;
-
-  this->show_page(0, LV_SCR_LOAD_ANIM_NONE, 0);
+  this->show_page(0, LV_SCREEN_LOAD_ANIM_NONE, 0);
   lv_display_trigger_activity(this->disp_);
+#ifdef USE_LVGL_ORIENTATION_TRIGGER
+  this->update_orientation_();
+#endif
 }
 
 void LvglComponent::update() {
@@ -633,22 +1809,43 @@ void LvglComponent::update() {
   if (this->is_paused()) {
     return;
   }
-  this->idle_callbacks_.call(lv_display_get_inactive_time(this->disp_));
+#ifdef USE_LVGL_IDLE_TRIGGER
+  this->idle_time_ = lv_display_get_inactive_time(this->disp_);
+  this->idle_callbacks_.call();
+#endif
 }
 
 void LvglComponent::loop() {
-  // Mark that loop has started - LVGL is now fully ready for operations
-  if (!this->loop_started_) {
-    this->loop_started_ = true;
-    ESP_LOGD(TAG, "LVGL loop started - system is now fully ready");
-  }
-
-  if (this->is_paused()) {
-    if (this->paused_ && this->show_snow_)
+  if (this->paused_) {
+#ifdef USE_LVGL_HID
+    for (auto *keypad : this->hid_keypads_)
+      keypad->run_paused();
+#endif
+    if (this->show_snow_)
       this->write_random_();
-  } else {
-    lv_timer_handler();
+    return;
   }
+  // Pause/resume the display's own refresh timer to track its busy state. While paused, LVGL
+  // still keeps track of invalidated areas but won't render or flush them, so nothing needs to
+  // be discarded or replayed: once resumed, the accumulated areas are simply drawn as normal.
+  // Input events and other timers keep being processed below regardless of this state.
+  if (this->update_when_display_idle_) {
+    bool busy = this->displays_busy_();
+    if (busy && !this->refr_timer_paused_) {
+      this->refr_timer_paused_ = true;
+      // calling lv_timer_pause() here would be ineffective; LVGL pauses and resumes the timer based on its own internal
+      // state, which is not aware of the display's busy state. Instead, we extend the timer period to avoid it firing
+      // while the display is busy.
+      lv_timer_set_period(this->refr_timer_, 5 * 60 * 1000);
+    } else if (!busy && this->refr_timer_paused_) {
+      this->refr_timer_paused_ = false;
+      lv_timer_set_period(this->refr_timer_, this->refr_timer_period_);
+      // Don't wait for the timer's next natural period: refresh right away now that the
+      // display is idle again.
+      lv_timer_ready(this->refr_timer_);
+    }
+  }
+  lv_timer_handler();
 }
 
 #ifdef USE_LVGL_ANIMIMG
@@ -663,84 +1860,89 @@ void LvglComponent::static_flush_cb(lv_display_t *disp_drv, const lv_area_t *are
   reinterpret_cast<LvglComponent *>(lv_display_get_user_data(disp_drv))->flush_cb_(disp_drv, area, color_p);
 }
 
+#ifdef USE_LVGL_SCALE
 /**
  * Function to apply colors to ticks based on position
  * @param e The event data
  * @param color_start The color to apply to the first tick
  * @param color_end  The color to apply to the last tick
+ * @param width
  */
-void lv_scale_draw_event_cb(lv_event_t *e, uint16_t range_start, uint16_t range_end, lv_color_t color_start,
-                            lv_color_t color_end, bool local) {
+void lv_scale_draw_event_cb(lv_event_t *e, int16_t range_start, int16_t range_end, lv_color_t color_start,
+                            lv_color_t color_end, int width, bool local) {
   auto *scale = static_cast<lv_obj_t *>(lv_event_get_target(e));
   lv_draw_task_t *task = lv_event_get_draw_task(e);
 
   if (lv_draw_task_get_type(task) == LV_DRAW_TASK_TYPE_LINE) {
     auto *line_dsc = static_cast<lv_draw_line_dsc_t *>(lv_draw_task_get_draw_dsc(task));
-    auto tick = line_dsc->base.id1;
+    int tick = line_dsc->base.id2;
     if (tick >= range_start && tick <= range_end) {
-      unsigned range = range_end - range_start;
+      int ratio;
       if (local) {
+        int range = range_end - range_start;
         tick -= range_start;
+        ratio = range == 0 ? 0 : (tick * 255) / range;
       } else {
-        range = lv_scale_get_total_tick_count(scale) - 1;
+        // total tick count is guaranteed to be at least 2.
+        ratio = (line_dsc->base.id1 * 255) / (lv_scale_get_total_tick_count(scale) - 1);
       }
-      if (range == 0)
-        range = 1;
-      auto ratio = (tick * 255) / range;
       line_dsc->color = lv_color_mix(color_end, color_start, ratio);
+      line_dsc->width += width;
     }
   }
 }
+#endif  // USE_LVGL_SCALE
 
+#ifdef USE_LVGL_GRADIENT
 /**
- * Draw event callback to offset major tick positions on a scale widget.
- * When used, all ticks are set as major (major_tick_every=1) and this callback
- * selectively applies minor tick styling to non-major ticks based on offset and stride.
- * @param e The event data
- * @param offset Tick index of the first major tick
- * @param stride Number of ticks between consecutive major ticks
+ *
+ * @param dsc The gradient descriptor containing the color stops
+ * @param pos The current position to calculate the color for
+ * @return The color for the given position
  */
-void lv_scale_tick_offset_event_cb(lv_event_t *e, uint16_t offset, uint16_t stride) {
-  auto *scale = static_cast<lv_obj_t *>(lv_event_get_target(e));
-  lv_draw_task_t *task = lv_event_get_draw_task(e);
-  auto type = lv_draw_task_get_type(task);
 
-  if (type == LV_DRAW_TASK_TYPE_LINE) {
-    auto *line_dsc = static_cast<lv_draw_line_dsc_t *>(lv_draw_task_get_draw_dsc(task));
-    auto tick_idx = line_dsc->base.id1;
+lv_color_t lv_grad_calculate_color(const lv_grad_dsc_t *dsc, int32_t pos) {
+  if (dsc->stops_count == 0)
+    return lv_color_black();
+  if (dsc->stops_count == 1 || pos <= dsc->stops[0].frac)
+    return dsc->stops[0].color;
+  if (pos >= dsc->stops[dsc->stops_count - 1].frac)
+    return dsc->stops[dsc->stops_count - 1].color;
+  int i = 1;
+  while (i < dsc->stops_count && dsc->stops[i].frac < pos)
+    i++;
+  auto *stop1 = &dsc->stops[i - 1];
+  auto *stop2 = &dsc->stops[i];
+  int32_t range = stop2->frac - stop1->frac;
+  int32_t offset = pos - stop1->frac;
+  return lv_color_mix(stop2->color, stop1->color, range == 0 ? 0 : (offset * 255) / range);
+}
+#endif  // USE_LVGL_GRADIENT
 
-    bool is_major = (tick_idx >= offset) && ((tick_idx - offset) % stride == 0);
+#ifdef USE_LVGL_MENU
+bool lv_menu_back_button_is_root_click(lv_obj_t *menu, lv_event_t *e) {
+  return lv_event_get_code(e) == LV_EVENT_CLICKED &&
+         lv_menu_back_button_is_root(menu, static_cast<lv_obj_t *>(lv_event_get_target(e)));
+}
+#endif  // USE_LVGL_MENU
 
-    if (!is_major) {
-      // Apply minor tick color and width from ITEMS part styles
-      line_dsc->color = lv_obj_get_style_line_color(scale, LV_PART_ITEMS);
-      line_dsc->width = lv_obj_get_style_line_width(scale, LV_PART_ITEMS);
-
-      // Shorten tick line to minor length using ratio of style lengths
-      int32_t minor_len = lv_obj_get_style_length(scale, LV_PART_ITEMS);
-      int32_t major_len = lv_obj_get_style_length(scale, LV_PART_INDICATOR);
-      if (major_len > 0 && minor_len > 0 && minor_len != major_len) {
-        auto dx = line_dsc->p1.x - line_dsc->p2.x;
-        auto dy = line_dsc->p1.y - line_dsc->p2.y;
-        line_dsc->p1.x = line_dsc->p2.x + dx * minor_len / major_len;
-        line_dsc->p1.y = line_dsc->p2.y + dy * minor_len / major_len;
-      }
-    }
-  } else if (type == LV_DRAW_TASK_TYPE_LABEL) {
-    auto *label_dsc = static_cast<lv_draw_label_dsc_t *>(lv_draw_task_get_draw_dsc(task));
-    auto tick_idx = label_dsc->base.id1;
-
-    bool is_major = (tick_idx >= offset) && ((tick_idx - offset) % stride == 0);
-
-    if (!is_major) {
-      // Hide label for non-major ticks
-      label_dsc->opa = LV_OPA_TRANSP;
-    }
+lv_point_t LvglComponent::get_touch_relative_to_obj(lv_obj_t *obj) {
+  auto *indev = lv_indev_get_act();
+  if (indev == nullptr) {
+    return {INT32_MAX, INT32_MAX};
   }
+  lv_point_t point;
+  lv_indev_get_point(indev, &point);
+  lv_area_t coords;
+  lv_obj_get_coords(obj, &coords);
+  point.x -= coords.x1;
+  point.y -= coords.y1;
+  return point;
 }
 
 static void lv_container_constructor(const lv_obj_class_t *class_p, lv_obj_t *obj) {
   LV_TRACE_OBJ_CREATE("begin");
+  lv_obj_set_clickable(obj, false);
   LV_UNUSED(class_p);
 }
 
@@ -757,6 +1959,24 @@ lv_obj_t *lv_container_create(lv_obj_t *parent) {
   return obj;
 }
 
+#ifdef USE_LVGL_LIST
+int lv_list_get_row_index(lv_obj_t *list, lv_obj_t *child) {
+  for (lv_obj_t *obj = child; obj != nullptr; obj = lv_obj_get_parent(obj)) {
+    if (lv_obj_get_parent(obj) == list)
+      return lv_obj_get_index(obj);
+  }
+  ESP_LOGW(TAG, "lvgl.list: entry is not inside the list it was added to");
+  return -1;
+}
+
+lv_obj_t *lv_list_get_row_for_remove(lv_obj_t *list, int index) {
+  lv_obj_t *child = index < 0 ? nullptr : lv_obj_get_child(list, index);
+  if (child == nullptr) {
+    ESP_LOGW(TAG, "lvgl.list.remove: index %d is out of range, ignoring", index);
+  }
+  return child;
+}
+#endif  // USE_LVGL_LIST
 }  // namespace esphome::lvgl
 
 lv_result_t lv_mem_test_core() { return LV_RESULT_OK; }
@@ -765,72 +1985,34 @@ void lv_mem_init() {}
 
 void lv_mem_deinit() {}
 
-#if defined(USE_HOST) || defined(USE_RP2040) || defined(USE_ESP8266)
-// Memory alignment for draw buffers on non-ESP32 platforms.
-// We use 64-byte alignment for optimal performance even though LV_DRAW_BUF_ALIGN
-// is set to 4 (to avoid warnings from LVGL's internal stack/static buffers).
-// Standard malloc() only guarantees 8-16 byte alignment, so we implement
-// our own aligned allocation.
-static constexpr size_t LVGL_ALIGNMENT = 64;
-
-// Store original pointer before aligned address for proper freeing
+#ifndef USE_ESP32
 void *lv_malloc_core(size_t size) {
-  if (size == 0)
-    return nullptr;
-
-  // Allocate extra space for alignment and to store original pointer
-  size_t total_size = size + LVGL_ALIGNMENT + sizeof(void *);
-  void *raw = malloc(total_size);  // NOLINT
-  if (raw == nullptr) {
+  auto *ptr = malloc(size);  // NOLINT
+  if (ptr == nullptr) {
     ESP_LOGE(esphome::lvgl::TAG, "Failed to allocate %zu bytes", size);
-    return nullptr;
   }
-
-  // Calculate aligned pointer (leaving space for original pointer storage)
-  uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
-  uintptr_t aligned_addr = (raw_addr + sizeof(void *) + LVGL_ALIGNMENT - 1) & ~(LVGL_ALIGNMENT - 1);
-  void *aligned = reinterpret_cast<void *>(aligned_addr);
-
-  // Store original pointer just before aligned address
-  reinterpret_cast<void **>(aligned)[-1] = raw;
-
-  return aligned;
+  return ptr;
 }
-
-void lv_free_core(void *ptr) {
-  if (ptr == nullptr)
-    return;
-  // Retrieve and free the original pointer
-  void *raw = reinterpret_cast<void **>(ptr)[-1];
-  free(raw);  // NOLINT
-}
-
-void *lv_realloc_core(void *ptr, size_t size) {
-  if (ptr == nullptr)
-    return lv_malloc_core(size);
-  if (size == 0) {
-    lv_free_core(ptr);
-    return nullptr;
-  }
-
-  // Allocate new aligned buffer and copy data
-  void *new_ptr = lv_malloc_core(size);
-  if (new_ptr == nullptr)
-    return nullptr;
-
-  // We don't know the old size, so we copy 'size' bytes (safe if new >= old)
-  // This is a limitation but matches typical realloc usage patterns
-  memcpy(new_ptr, ptr, size);
-  lv_free_core(ptr);
-
-  return new_ptr;
-}
+void lv_free_core(void *ptr) { return free(ptr); }                            // NOLINT
+void *lv_realloc_core(void *ptr, size_t size) { return realloc(ptr, size); }  // NOLINT
 
 void lv_mem_monitor_core(lv_mem_monitor_t *mon_p) { memset(mon_p, 0, sizeof(lv_mem_monitor_t)); }
+static void *lv_alloc_draw_buf(size_t size, bool internal) {
+  return malloc(size);  // NOLINT
+}
 
-#endif
-#ifdef USE_ESP32
+#else
 static unsigned cap_bits = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;  // NOLINT
+
+static void *lv_alloc_draw_buf(size_t size, bool internal) {
+  void *buffer;
+  size = LV_ROUND_UP(size, LV_DRAW_BUF_ALIGN);
+  buffer = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, size, internal ? MALLOC_CAP_8BIT : cap_bits);  // NOLINT
+  if (buffer == nullptr) {
+    ESP_LOGW(esphome::lvgl::TAG, "Failed to allocate %zu bytes for %sdraw buffer", size, internal ? "internal " : "");
+  }
+  return buffer;
+}
 
 void lv_mem_monitor_core(lv_mem_monitor_t *mon_p) {
   multi_heap_info_t heap_info;
@@ -847,32 +2029,16 @@ void lv_mem_monitor_core(lv_mem_monitor_t *mon_p) {
 
 void *lv_malloc_core(size_t size) {
   void *ptr;
-  // Use 64-byte alignment for optimal ESP32 PSRAM/cache performance.
-  // Note: LV_DRAW_BUF_ALIGN is set to 4 to avoid LVGL warnings from
-  // internal stack/static buffers, but heap allocations use 64-byte alignment.
-  constexpr size_t LVGL_ALIGNMENT = 64;
-
-  // BUGFIX: Don't modify global cap_bits - use local variable
-  unsigned caps = cap_bits;
-
-  // Try PSRAM first
-  ptr = heap_caps_aligned_alloc(LVGL_ALIGNMENT, size, caps);
+  ptr = heap_caps_malloc(size, cap_bits);
   if (ptr == nullptr) {
-    // Fallback to internal RAM if PSRAM allocation fails
-    caps = MALLOC_CAP_8BIT;
-    ptr = heap_caps_aligned_alloc(LVGL_ALIGNMENT, size, caps);
+    cap_bits = MALLOC_CAP_8BIT;
+    ptr = heap_caps_malloc(size, cap_bits);
   }
-
   if (ptr == nullptr) {
-    ESP_LOGE(esphome::lvgl::TAG, "Failed to allocate %zu bytes (64-byte aligned)", size);
+    ESP_LOGE(esphome::lvgl::TAG, "Failed to allocate %zu bytes", size);
     return nullptr;
   }
-
-  // Log only very large buffers (>1MB) for debugging
-  if (size > 1000000) {
-    ESP_LOGI(esphome::lvgl::TAG, "Large buffer allocated: %zu bytes at %p", size, ptr);
-  }
-
+  ESP_LOGV(esphome::lvgl::TAG, "allocate %zu - > %p", size, ptr);
   return ptr;
 }
 
@@ -885,26 +2051,6 @@ void lv_free_core(void *ptr) {
 
 void *lv_realloc_core(void *ptr, size_t size) {
   ESP_LOGV(esphome::lvgl::TAG, "realloc %p: %zu", ptr, size);
-
-  if (ptr == nullptr)
-    return lv_malloc_core(size);
-  if (size == 0) {
-    lv_free_core(ptr);
-    return nullptr;
-  }
-
-  // heap_caps_realloc does NOT preserve 64-byte alignment, so we must
-  // allocate a fresh aligned buffer and copy manually.
-  void *new_ptr = lv_malloc_core(size);
-  if (new_ptr == nullptr)
-    return nullptr;
-
-  // Use heap_caps_get_allocated_size() to know the real old block size so we
-  // never read past the end of the original allocation.
-  size_t old_size = heap_caps_get_allocated_size(ptr);
-  memcpy(new_ptr, ptr, old_size < size ? old_size : size);
-  lv_free_core(ptr);
-
-  return new_ptr;
+  return heap_caps_realloc(ptr, size, cap_bits);
 }
 #endif
