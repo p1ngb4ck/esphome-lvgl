@@ -18,10 +18,14 @@ from esphome.components.const import (
 )
 from esphome.components.display import Display, get_display_metadata, validate_rotation
 from esphome.components.esp32 import (
+    LOOP_TASK_STACK_SIZE_MAX,
     VARIANT_ESP32P4,
     add_idf_component,
     add_idf_sdkconfig_option,
+    configured_idf_component,
     get_esp32_variant,
+    loop_task_stack_size,
+    sync_registry_component,
 )
 from esphome.components.image import (
     CONF_OPAQUE,
@@ -53,7 +57,7 @@ from esphome.const import (
     CONF_TYPE,
 )
 from esphome.core import CORE, ID, Lambda
-from esphome.cpp_generator import MockObj
+from esphome.cpp_generator import AssignmentExpression, MockObj
 from esphome.final_validate import full_config
 from esphome.helpers import path_define_flag, write_file_if_changed
 from esphome.schema_extractors import SCHEMA_EXTRACT, schema_extractor
@@ -83,16 +87,19 @@ from .hid_input import (
     CONF_HID_KEYBOARDS,
     CONF_HID_POINTERS,
     CONF_KEY_BINDINGS,
+    CONF_REGISTERED_HID_INPUTS,
     CONF_REMOTE_INPUT,
     HID_KEYBOARDS_CONFIG,
     HID_POINTERS_CONFIG,
     KEY_BINDINGS_SCHEMA,
+    REGISTERED_HID_INPUTS_CONFIG,
     REMOTE_INPUT_CONFIG,
     hid_inputs_to_code,
 )
 from .keypads import KEYPADS_CONFIG, keypads_to_code
 from .lv_validation import lv_bool
 from .lvcode import LvContext, LvglComponent, lvgl_static
+from .lvgl_patch import LVGL_PATCHES
 from .schemas import (
     DISP_BG_SCHEMA,
     FULL_STYLE_SCHEMA,
@@ -107,6 +114,7 @@ from .schemas import (
     container_schema_value,
     theme_schema,
 )
+from .stack import LVGL_IDF_COMPONENT, check_stack_size
 from .styles import styles_to_code, theme_to_code
 from .touchscreens import touchscreen_schema, touchscreens_to_code
 from .trigger import generate_align_tos, generate_triggers
@@ -184,7 +192,7 @@ def as_macro(macro, value):
     return f"#define {macro} {value}"
 
 
-LVGL_VERSION = "9.6.0"
+LVGL_VERSION = "9.6.1"
 LV_CONF_FILENAME = "lv_conf.h"
 LV_CONF_H_FORMAT = """\
 #pragma once
@@ -322,6 +330,15 @@ def final_validation(config_list):
     if len(config_list) != 1:
         multi_conf_validate(config_list)
 
+    if CORE.is_esp32:
+        check_stack_size(
+            config_list,
+            LVGL_VERSION,
+            configured_idf_component(LVGL_IDF_COMPONENT),
+            loop_task_stack_size(),
+            LOOP_TASK_STACK_SIZE_MAX,
+        )
+
     for img in get_lv_images_used():
         path = global_config.get_path_for_id(img.id)[:-1]
         # An image nested in another platform (sendspin's current_image) takes its type from the parent
@@ -363,6 +380,12 @@ def final_validation(config_list):
     validate_menu_pages(global_config)
 
 
+DEPTH_IMAGE_FORMATS = {
+    16: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+    32: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+}
+
+
 async def to_code(configs):
     config_0 = configs[0]
     # Global configuration
@@ -380,7 +403,15 @@ async def to_code(configs):
             df.add_define("LV_DRAW_BUF_ALIGN", "64")
         else:
             df.add_define("LV_DRAW_BUF_ALIGN", "32")
-        add_idf_component(name="lvgl/lvgl", ref=LVGL_VERSION)
+        df.add_define("LV_USE_BIDI", "1")
+        df.add_define("LV_BIDI_BASE_DIR_DEF", "LV_BASE_DIR_LTR")
+        df.add_define("LV_USE_ARABIC_PERSIAN_CHARS", "1")
+        add_idf_component(
+            name=LVGL_IDF_COMPONENT,
+            ref=LVGL_VERSION,
+            override_path=sync_registry_component("lvgl", "lvgl", LVGL_VERSION, LVGL_PATCHES),
+        )
+        add_idf_component(name="lvgl_env", path=str((Path(__file__).parent / "lvgl_env").resolve()))
     else:
         df.add_define("LV_DRAW_BUF_ALIGN", "1")
         cg.add_library("lvgl/lvgl", LVGL_VERSION)
@@ -447,12 +478,12 @@ async def to_code(configs):
             True,
             type=lv_font_t.operator("ptr").operator("const"),
         )
-        # static=False because LV_FONT_CUSTOM_DECLARE creates an extern declaration
-        cg.new_variable(
-            globfont_id,
-            MockObj(await lvalid.lv_font.process(default_font), "->").get_lv_font(),
-            static=False,
-        )
+        default_lv_font = MockObj(await lvalid.lv_font.process(default_font), "->").get_lv_font()
+        if CORE.is_esp32:
+            cg.add(AssignmentExpression(None, "", globfont_id, default_lv_font))
+        else:
+            # static=False because LV_FONT_CUSTOM_DECLARE creates an extern declaration
+            cg.new_variable(globfont_id, default_lv_font, static=False)
         df.add_define("LV_FONT_DEFAULT", df.DEFAULT_ESPHOME_FONT)
     else:
         df.add_define("LV_FONT_DEFAULT", await lvalid.lv_font.process(default_font))
@@ -492,8 +523,8 @@ async def to_code(configs):
                     df.LOGGER.info("LVGL will use software rotation (PPA accelerated)")
                 else:
                     df.LOGGER.info("LVGL will use software rotation")
-        lv_component = cg.new_Pvariable(
-            config[CONF_ID],
+        lv_component = await cg.new_component(
+            config,
             displays,
             frac,
             config[df.CONF_FULL_REFRESH],
@@ -502,10 +533,9 @@ async def to_code(configs):
             config[df.CONF_UPDATE_WHEN_DISPLAY_IDLE],
             rotation_type,
         )
-        await cg.register_component(lv_component, config)
         if (video_output := config.get(CONF_VIDEO_OUTPUT)) is not None:
             CORE.add_job(lvgl_video_output_to_code, lv_component, displays[0], video_output)
-        if rotation := config.get(CONF_ROTATION):
+        if (rotation := config.get(CONF_ROTATION)) is not None:
             cg.add(lv_component.set_rotation(rotation))
         if paused := config[df.CONF_PAUSED]:
             cg.add(lv_component.set_paused(paused, False))
@@ -562,6 +592,14 @@ async def to_code(configs):
                     cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
 
     # This must be done after all widgets are created
+    if (CORE.config.get("package_manager") or {}).get("packages"):
+        from .schemas import WIDGET_TYPES
+
+        for widget_type in WIDGET_TYPES.values():
+            if getattr(widget_type, "vector", False) and not df.is_defined("LV_USE_THORVG"):
+                continue
+            df.add_lv_use(widget_type.name, *widget_type.get_uses())
+        df.add_define("LV_USE_SNAPSHOT", "1")
     styles_used = df.get_styles_used()
     apply_style_driven_defines(styles_used)
     for use in df.get_lv_uses():
@@ -574,6 +612,7 @@ async def to_code(configs):
     # The display buffer format is always needed, RGB565 is used by canvas buffers and
     # ARGB8888 for layer blending
     lv_image_formats = {"RGB565", display_format, "ARGB8888"}
+    lv_image_formats.update(DEPTH_IMAGE_FORMATS[config_0[CONF_COLOR_DEPTH]])
 
     for image_id in get_lv_images_used():
         await cg.get_variable(image_id)
@@ -690,6 +729,7 @@ LVGL_TOP_LEVEL_SCHEMA = (
             cv.Optional(df.CONF_KEYPADS, default=None): KEYPADS_CONFIG,
             cv.Optional(CONF_HID_KEYBOARDS): HID_KEYBOARDS_CONFIG,
             cv.Optional(CONF_HID_POINTERS): HID_POINTERS_CONFIG,
+            cv.Optional(CONF_REGISTERED_HID_INPUTS): REGISTERED_HID_INPUTS_CONFIG,
             cv.Optional(CONF_REMOTE_INPUT): REMOTE_INPUT_CONFIG,
             cv.Optional(CONF_KEY_BINDINGS, default={}): KEY_BINDINGS_SCHEMA,
             cv.GenerateID(df.CONF_DEFAULT_GROUP): cv.declare_id(lv_group_t),

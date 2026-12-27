@@ -261,6 +261,24 @@ class WidgetType:
         """
         return [(w, part)]
 
+    def child_containers(self, config: dict) -> list[tuple[int, dict]]:
+        """
+        Get the configs whose ``widgets:`` become children of this widget, each paired with
+        the number of LVGL objects the widget creates between itself and those children.
+        :param config: Its configuration
+        :return:
+        """
+        return [(0, config)]
+
+    def internal_depth(self, config: dict) -> int:
+        """
+        Get the number of levels of LVGL objects the widget creates below itself, apart from
+        its configured children, such as the label inside a textarea.
+        :param config: Its configuration
+        :return:
+        """
+        return 0
+
     def get_uses(self) -> tuple:
         """
         Get a list of other widgets used by this one
@@ -632,7 +650,7 @@ def _grid_descriptor_array(name: str, specs) -> MockObj:
     return cg.static_const_array(arr_id, cg.RawExpression(initializer))
 
 
-def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
+async def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
     """Apply the layout options present in ``layout`` to ``w``.
 
     Only options actually present are applied, so this works both for widget
@@ -641,10 +659,15 @@ def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
     changed). ``base_name`` names the generated grid descriptor arrays and is
     only required at creation, when ``grid_rows``/``grid_columns`` are present.
     """
+    from esphome.cpp_generator import StaticCastExpression
+
+    from ..defines import FLEX_FLOWS
+    from ..lv_validation import padding
+
     if (pad_row := layout.get(CONF_PAD_ROW)) is not None:
-        w.set_style(CONF_PAD_ROW, pad_row)
+        w.set_style(CONF_PAD_ROW, await padding.process(pad_row))
     if (pad_column := layout.get(CONF_PAD_COLUMN)) is not None:
-        w.set_style(CONF_PAD_COLUMN, pad_column)
+        w.set_style(CONF_PAD_COLUMN, await padding.process(pad_column))
     if (rows := layout.get(CONF_GRID_ROWS)) is not None:
         w.set_style(
             "grid_row_dsc_array", _grid_descriptor_array(f"{base_name}_row_dsc", rows)
@@ -659,7 +682,11 @@ def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
     if (align := layout.get(CONF_GRID_ROW_ALIGN)) is not None:
         w.set_style(CONF_GRID_ROW_ALIGN, literal(align))
     if (flow := layout.get(CONF_FLEX_FLOW)) is not None:
-        lv_obj.set_flex_flow(w.obj, literal(flow))
+        if isinstance(flow, cv.Lambda):
+            flow = StaticCastExpression("lv_flex_flow_t", await FLEX_FLOWS.one_of.process(flow))
+        else:
+            flow = literal(flow)
+        lv_obj.set_flex_flow(w.obj, flow)
     if (main := layout.get(CONF_FLEX_ALIGN_MAIN)) is not None:
         w.set_style("flex_main_place", literal(main))
     if (cross := layout.get(CONF_FLEX_ALIGN_CROSS)) is not None:
@@ -699,7 +726,7 @@ async def set_obj_properties(w: Widget, config):
             base_name = str(config[CONF_ID])
         else:
             base_name = None
-        _set_layout_options(w, layout, base_name)
+        await _set_layout_options(w, layout, base_name)
     for where, prop in misplaced_obj_properties(config):
         add_warning(
             f"'{prop}' applies to a widget as a whole, not to one part or state of it, so "
@@ -757,9 +784,17 @@ async def set_obj_properties(w: Widget, config):
         state = getattr(LV_STATE, key.upper())
         w.set_state(state, value)
 
+    from ..defines import CONF_EXT_CLICK_AREA
+    from ..lv_validation import pixels
+
     for property in OBJ_PROPERTIES:
         for target in w.type.obj_targets(w, property):
-            await target.set_property(property, config, lv_name="obj")
+            await target.set_property(
+                property,
+                config,
+                lv_name="obj",
+                processor=pixels if property == CONF_EXT_CLICK_AREA else None,
+            )
 
 
 async def add_widgets(parent: Widget, config: dict):
@@ -772,6 +807,28 @@ async def add_widgets(parent: Widget, config: dict):
     for w in config.get(CONF_WIDGETS, ()):
         w_type, w_cnfig = next(iter(w.items()))
         await widget_to_code(w_cnfig, w_type, parent.obj)
+
+
+def _widgets_depth(container: dict) -> int:
+    from ..schemas import WIDGET_TYPES
+
+    deepest = 0
+    for entry in container.get(CONF_WIDGETS, ()):
+        w_type, w_config = next(iter(entry.items()))
+        spec = w_type if isinstance(w_type, WidgetType) else WIDGET_TYPES[w_type]
+        deepest = max(deepest, widget_depth(spec, w_config))
+    return deepest
+
+
+def widget_depth(spec: WidgetType, config: dict) -> int:
+    """Return the number of LVGL objects on the longest path down from a widget, itself included."""
+    return 1 + max(
+        spec.internal_depth(config),
+        *(
+            extra + _widgets_depth(container)
+            for extra, container in spec.child_containers(config)
+        ),
+    )
 
 
 async def widget_to_code(w_cnfig, w_type: WidgetType | str, parent) -> Widget:

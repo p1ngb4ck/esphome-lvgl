@@ -14,6 +14,7 @@ from esphome.const import (
     CONF_ON_VALUE,
     CONF_TEXT,
 )
+from esphome.core import ID
 from esphome.cpp_generator import MockObj
 from esphome.schema_extractors import SCHEMA_EXTRACT, schema_extractor
 
@@ -29,7 +30,9 @@ from ..defines import (
     SWIPE_TRIGGERS,
     TYPE_FLEX,
     add_lv_use,
+    get_list_rows,
     get_list_triggers,
+    get_widget_map,
     literal,
 )
 from ..lv_validation import lv_int, lv_text, padding
@@ -65,7 +68,7 @@ from . import (
 from .buttonmatrix import CONF_BUTTONMATRIX
 from .canvas import CONF_CANVAS
 from .keyboard import CONF_KEYBOARD
-from .label import CONF_LABEL
+from .label import CONF_LABEL, unbind_on_delete
 from .meter import CONF_METER
 from .tabview import CONF_TABVIEW
 from .tileview import CONF_TILEVIEW
@@ -164,6 +167,10 @@ class ListType(WidgetType):
     def get_uses(self):
         return TYPE_FLEX, CONF_LABEL, CONF_BUTTON
 
+    def child_containers(self, config: dict) -> list[tuple[int, dict]]:
+        rows = get_list_rows().get(config[CONF_ID].id, [])
+        return [(0, config), (0, {CONF_WIDGETS: rows})]
+
     async def on_create(self, var: MockObj, config: dict) -> None:
         # Runs before Widget.create() registers this list
         on_add = config.get(CONF_ON_ADD, ())
@@ -174,20 +181,49 @@ class ListType(WidgetType):
         triggers.on_add.extend(_declare_functions(triggers, on_add))
         triggers.on_remove.extend(_declare_functions(triggers, on_remove))
 
+    async def to_code(self, w: Widget, config: dict) -> None:
+        # lvgl.list.remove and lvgl.list.clear delete these rows too
+        _unbind_labels_on_delete(config)
+
+
+def _unbind_labels_on_delete(container: dict) -> None:
+    for child in container.get(CONF_WIDGETS, ()):
+        [(w_type, conf)] = child.items()
+        spec = w_type if isinstance(w_type, WidgetType) else WIDGET_TYPES[w_type]
+        if spec.name == CONF_LABEL and (
+            label := get_widget_map().get(conf.get(CONF_ID))
+        ):
+            unbind_on_delete(label.obj, conf)
+        for _, inner in spec.child_containers(conf):
+            _unbind_labels_on_delete(inner)
+
 
 list_spec = ListType()
 
 LIST_ID_SCHEMA = cv.Schema({cv.Required(CONF_ID): cv.use_id(lv_list_t)})
 
 
+def _record_list_row(list_id: ID, row: dict) -> None:
+    get_list_rows().setdefault(list_id.id, []).append(row)
+
+
+def _record_text_row(config: dict) -> dict:
+    # The row is a label
+    _record_list_row(config[CONF_ID], {CONF_LABEL: {}})
+    return config
+
+
 @automation.register_action(
     "lvgl.list.add_text",
     automation.ApplyAction,
-    LIST_ID_SCHEMA.extend(
-        {
-            cv.Required(CONF_TEXT): lv_text,
-            cv.Optional(CONF_INDEX): cv.templatable(cv.int_),
-        }
+    cv.All(
+        LIST_ID_SCHEMA.extend(
+            {
+                cv.Required(CONF_TEXT): lv_text,
+                cv.Optional(CONF_INDEX): cv.templatable(cv.int_),
+            }
+        ),
+        _record_text_row,
     ),
     synchronous=True,
 )
@@ -300,6 +336,7 @@ def list_add_schema(value: Any) -> Any:
     [(w_type_name, w_conf)] = result[CONF_WIDGET][0].items()
     _check_dynamic_widget_supported(w_type_name, w_conf)
     _check_no_unsupported_triggers(w_type_name, w_conf)
+    _record_list_row(list_id, result[CONF_WIDGET][0])
     return result
 
 
@@ -413,6 +450,8 @@ async def _finish_dynamic_widget(
     await set_obj_properties(w, w_conf)
     apply_debug_outline(w)
     await w.type.to_code(w, w_conf)
+    if w.type.name == CONF_LABEL:
+        unbind_on_delete(w.obj, w_conf)
     await _wire_dynamic_triggers(w, w_conf)
     for child in w_conf.get(CONF_WIDGETS, ()):
         [(child_type, child_conf)] = child.items()
